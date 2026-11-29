@@ -1,4 +1,5 @@
 import { getSettings } from '../settings';
+import { sttReady, sttPolish } from './sttSocket';
 
 // Async description polish. Dictation lands raw text instantly; if polish is on we then
 // send just that TEXT to the server's /polish route (a tiny payload) and let the local
@@ -13,6 +14,7 @@ export function polishAvailable(): boolean {
 
 export async function requestPolish(text: string): Promise<string> {
   if (!text.trim()) return text;
+  if (sttReady()) return (await sttPolish(text)) || text;
   const res = await fetch('/polish', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

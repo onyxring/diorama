@@ -9,10 +9,12 @@ export interface Settings {
   openaiKey: string;
   polish: boolean;         // LLM copy-edit of long-form dictation (local server only)
   defaultType: string;     // type stamped on newly-created objects
+  micId: string;           // chosen microphone's deviceId; '' = the browser's default
+  exportTarget: string;    // export target id (export/index.ts)
 }
 
 const KEY = 'diorama.settings';
-const DEFAULTS: Settings = { engine: 'ondevice', groqKey: '', openaiKey: '', polish: true, defaultType: 'object' };
+const DEFAULTS: Settings = { engine: 'ondevice', groqKey: '', openaiKey: '', polish: true, defaultType: 'object', micId: '', exportTarget: 'beguile' };
 
 export function getSettings(): Settings {
   try {

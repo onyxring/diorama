@@ -1,158 +1,191 @@
 import type { World } from './world';
-import { emptyWorld } from './world';
+import { emptyWorld, migrateExits } from './world';
+import { mergeTypes, ensureTypeDef, saveTypes } from './types';
+import type { Shape, TypeDef } from './types';
+import * as Y from 'yjs';
+import { openDoc, readWorld, writeWorld, observeWorld, LOCAL, type DocHandle } from './ydoc';
 
-// Persist worlds to localStorage, keyed by name, so a refresh (or iOS backgrounding the PWA)
-// keeps everything AND you can keep several worlds and switch between them. The model is plain
-// serializable data, so this is JSON in/out. Writes are debounced (dictation/drags fire fast)
-// and flushed when the tab goes away so an edit right before a refresh still lands.
+// The map library. Each map is a Yjs document (see ydoc.ts) keyed by a stable id, so renaming
+// never breaks anything. The list of maps comes from the store server and is cached here so
+// the app also starts offline. A map created offline lives only on this device until it first
+// syncs; one deleted on another device disappears here at the next refresh.
 
-const KEY = 'diorama.store';
-const LEGACY = 'diorama.world';        // the previous single-world key (migrated on first read)
-const VERSION = 1;
-const DEFAULT_NAME = 'My World';
-
-interface Store {
-  version: number;
-  current: string;                     // name of the active world (a key in `worlds`)
-  worlds: Record<string, World>;       // keyed by world.name
+export interface MapInfo {
+  id: string;
+  title: string;
+  updated: number;
+  synced?: boolean;            // seen in the server's list at least once
 }
 
-// Bring older/partial data up to the current shape (e.g. rooms predating `type`).
+const LIST_KEY = 'diorama.maps';
+const CURRENT_KEY = 'diorama.current';
+const OLD_KEY = 'diorama.store';                 // the earlier localStorage-only format
+const MIGRATED_KEY = 'diorama.migrated';
+const DEFAULT_TITLE = 'My World';
+
+let maps: MapInfo[] = readList();
+let current: { id: string; handle: DocHandle; world: World; unobserve: () => void; undo: Y.UndoManager } | null = null;
+const remoteListeners = new Set<() => void>();
+const statusListeners = new Set<(online: boolean) => void>();
+
+function readList(): MapInfo[] {
+  try { return JSON.parse(localStorage.getItem(LIST_KEY) || '[]'); } catch { return []; }
+}
+function writeList(): void { localStorage.setItem(LIST_KEY, JSON.stringify(maps)); }
+
+function newId(): string {
+  return (crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`).replace(/[^A-Za-z0-9-]/g, '');
+}
+
+// Bring older data up to the current shape (rooms predating `type`, types kept per map).
 function normalize(world: World): World {
   for (const r of world.rooms) {
     if (typeof (r as { type?: unknown }).type !== 'string') r.type = 'object';
   }
+  const legacy = world as { types?: Record<string, TypeDef>; typeShapes?: Record<string, Shape> };
+  if (legacy.types) { mergeTypes(legacy.types); delete legacy.types; }
+  if (legacy.typeShapes) {
+    for (const [t, sh] of Object.entries(legacy.typeShapes)) ensureTypeDef(t).shape ??= sh;
+    saveTypes();
+    delete legacy.typeShapes;
+  }
   return world;
 }
 
-function freshStore(): Store {
-  const w = emptyWorld(DEFAULT_NAME);
-  return { version: VERSION, current: w.name, worlds: { [w.name]: w } };
+/** Write a world into a new map document and add it to the list. */
+async function addMap(world: World): Promise<string> {
+  const id = newId();
+  const h = openDoc(`map/${id}`);
+  await h.local;
+  writeWorld(h.doc, world);
+  maps.unshift({ id, title: world.name, updated: Date.now() });
+  writeList();
+  // Give the cache (and the server, if reachable) a moment to take the first write.
+  setTimeout(() => h.destroy(), 3000);
+  return id;
 }
 
-function readStore(): Store {
+/** One-time move of maps from the earlier localStorage-only format into documents. */
+async function migrateOld(): Promise<void> {
+  if (localStorage.getItem(MIGRATED_KEY)) return;
   try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) {
-      const s = JSON.parse(raw) as Store;
-      if (s && s.worlds && typeof s.worlds === 'object' && Object.keys(s.worlds).length) {
-        for (const w of Object.values(s.worlds)) normalize(w);
-        if (!s.worlds[s.current]) s.current = Object.keys(s.worlds)[0];
-        return s;
-      }
+    const old = JSON.parse(localStorage.getItem(OLD_KEY) || 'null') as { current?: string; worlds?: Record<string, World> } | null;
+    let currentId = '';
+    for (const w of Object.values(old?.worlds ?? {})) {
+      if (!w || !Array.isArray(w.rooms)) continue;
+      const id = await addMap(normalize(w));
+      if (w.name === old?.current) currentId = id;
     }
-    // migrate the legacy single-world payload, if any
-    const legacy = localStorage.getItem(LEGACY);
-    if (legacy) {
-      const data = JSON.parse(legacy) as { world?: World };
-      const w = data?.world;
-      if (w && Array.isArray(w.rooms)) {
-        w.name = w.name || DEFAULT_NAME;
-        normalize(w);
-        localStorage.removeItem(LEGACY);
-        const s: Store = { version: VERSION, current: w.name, worlds: { [w.name]: w } };
-        writeNow(s);
-        return s;
-      }
-    }
-  } catch {
-    /* fall through to a fresh store */
-  }
-  return freshStore();
+    if (currentId) localStorage.setItem(CURRENT_KEY, currentId);
+  } catch { /* unreadable: start fresh; the old key is left in place */ }
+  localStorage.setItem(MIGRATED_KEY, String(Date.now()));
 }
 
-const store: Store = readStore();
-
-// ── debounced persistence ─────────────────────────────────────────────────────
-let timer: number | undefined;
-
-function writeNow(s: Store = store): void {
-  try {
-    localStorage.setItem(KEY, JSON.stringify(s));
-  } catch {
-    /* quota / private mode — don't crash the editor */
-  }
-}
-
-function scheduleWrite(): void {
-  if (timer !== undefined) clearTimeout(timer);
-  timer = window.setTimeout(() => { timer = undefined; writeNow(); }, 400);
-}
-
-if (typeof window !== 'undefined') {
-  const flush = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } writeNow(); };
-  window.addEventListener('pagehide', flush);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flush();
+async function open(id: string): Promise<World> {
+  if (current) { current.unobserve(); current.undo.destroy(); current.handle.destroy(); current = null; }
+  const handle = openDoc(`map/${id}`);
+  await handle.local;
+  const world = emptyWorld(maps.find((m) => m.id === id)?.title ?? DEFAULT_TITLE);
+  readWorld(handle.doc, world);
+  if (migrateExits(world)) writeWorld(handle.doc, world);     // exits → direction properties
+  const unobserve = observeWorld(handle.doc, world, () => {
+    const info = maps.find((m) => m.id === id);
+    if (info && info.title !== world.name) { info.title = world.name; writeList(); }
+    for (const f of remoteListeners) f();
   });
+  handle.ws.on('status', (e: { status: string }) => { for (const f of statusListeners) f(e.status === 'connected'); });
+  // Undo covers this device's own edits only; edits arriving from other devices are left alone.
+  const undo = new Y.UndoManager([handle.doc.getMap('meta'), handle.doc.getMap('rooms')], { trackedOrigins: new Set([LOCAL]) });
+  current = { id, handle, world, unobserve, undo };
+  localStorage.setItem(CURRENT_KEY, id);
+  return world;
 }
 
 // ── public API ────────────────────────────────────────────────────────────────
 
-/** The active world (mutate it freely; call saveCurrent to persist). */
-export function currentWorld(): World { return store.worlds[store.current]; }
+/** Open the map in use last time (or the first, or a new one). Call once at startup. */
+export async function openCurrent(): Promise<World> {
+  await migrateOld();
+  // A device with nothing cached asks the server first, so it doesn't start a blank map.
+  if (!maps.length) await Promise.race([refreshMaps(), new Promise((r) => setTimeout(r, 3000))]);
+  const want = localStorage.getItem(CURRENT_KEY);
+  const id = maps.find((m) => m.id === want)?.id ?? maps[0]?.id ?? await addMap(emptyWorld(DEFAULT_TITLE));
+  return open(id);
+}
 
-/** All world names, in insertion order. */
-export function worldNames(): string[] { return Object.keys(store.worlds); }
+export function currentId(): string { return current?.id ?? ''; }
 
-/** Name of the active world. */
-export function currentName(): string { return store.current; }
-
-/** Persist the active world. Re-keys automatically if its name changed (a rename). */
+/** Save the open map: copies whatever changed into its document. */
 export function saveCurrent(world: World): void {
-  if (store.current !== world.name) {
-    delete store.worlds[store.current];
-    store.current = world.name;
+  if (!current || current.world !== world) return;
+  writeWorld(current.handle.doc, world);
+  const info = maps.find((m) => m.id === current!.id);
+  if (info) { info.title = world.name; info.updated = Date.now(); writeList(); }
+}
+
+/** The cached list of maps, newest first. */
+export function listMaps(): MapInfo[] { return maps; }
+
+/** Merge the server's list into the cached one; returns the result. */
+export async function refreshMaps(): Promise<MapInfo[]> {
+  let server: MapInfo[];
+  try {
+    const res = await fetch('/api/maps', { headers: { accept: 'application/json' } });
+    if (!res.ok) return maps;
+    server = await res.json();
+  } catch { return maps; }
+  const onServer = new Set(server.map((m) => m.id));
+  const gone = maps.filter((m) => m.synced && !onServer.has(m.id) && m.id !== current?.id);
+  for (const m of gone) void openDoc(`map/${m.id}`).clear();
+  const pending = maps.filter((m) => !m.synced && !onServer.has(m.id));
+  maps = [...server.map((m) => ({ ...m, synced: true })), ...pending].sort((a, b) => b.updated - a.updated);
+  writeList();
+  return maps;
+}
+
+export function switchTo(id: string): Promise<World> { return open(id); }
+
+/** Create an empty map and open it. */
+export async function createMap(title: string): Promise<World> {
+  return open(await addMap(emptyWorld(title.trim() || DEFAULT_TITLE)));
+}
+
+/** Rename any map (the open one directly; others by briefly opening their document). */
+export async function renameMap(id: string, title: string): Promise<void> {
+  const t = title.trim();
+  if (!t) return;
+  if (current?.id === id) { current.world.name = t; saveCurrent(current.world); return; }
+  const h = openDoc(`map/${id}`);
+  await h.local;
+  h.doc.getMap('meta').set('title', t);
+  const info = maps.find((m) => m.id === id);
+  if (info) { info.title = t; writeList(); }
+  setTimeout(() => h.destroy(), 3000);
+}
+
+/** Delete a map everywhere; returns the map that is open afterward. */
+export async function deleteMap(id: string): Promise<World> {
+  try { await fetch(`/api/maps/${id}`, { method: 'DELETE' }); } catch { /* offline: removed here only */ }
+  const wasCurrent = current?.id === id;
+  if (wasCurrent) { current!.unobserve(); await current!.handle.clear(); current = null; }
+  else await openDoc(`map/${id}`).clear();
+  maps = maps.filter((m) => m.id !== id);
+  writeList();
+  if (wasCurrent || !current) {
+    return maps.length ? open(maps[0].id) : open(await addMap(emptyWorld(DEFAULT_TITLE)));
   }
-  store.worlds[world.name] = world;
-  scheduleWrite();
+  return current.world;
 }
 
-/** Switch to an existing world; returns it (or the unchanged current if the name is unknown). */
-export function switchTo(name: string): World {
-  if (store.worlds[name]) { store.current = name; scheduleWrite(); }
-  return currentWorld();
-}
+/** Undo / redo this device's last edit to the open map. The editor refreshes through
+ *  onRemoteChange, like any change that didn't come from the editor itself. */
+export function undo(): void { current?.undo.undo(); }
+/** End the current undo step, so the next edit undoes on its own (typing groups otherwise). */
+export function checkpoint(): void { current?.undo.stopCapturing(); }
+export function redo(): void { current?.undo.redo(); }
 
-function uniqueWorldName(base: string): string {
-  const b = base.trim() || DEFAULT_NAME;
-  if (!store.worlds[b]) return b;
-  let n = 2;
-  while (store.worlds[`${b} ${n}`]) n += 1;
-  return `${b} ${n}`;
-}
+/** Called after another device (or the local cache) changes the open map. */
+export function onRemoteChange(f: () => void): void { remoteListeners.add(f); }
 
-/** Create a new (empty) world and make it active. */
-export function createNamed(name: string): World {
-  const w = emptyWorld(uniqueWorldName(name));
-  store.worlds[w.name] = w;
-  store.current = w.name;
-  scheduleWrite();
-  return w;
-}
-
-/** Rename a world (no-op if the new name is taken by a different world). */
-export function renameWorld(oldName: string, newName: string): void {
-  const w = store.worlds[oldName];
-  const target = newName.trim();
-  if (!w || !target || (store.worlds[target] && target !== oldName)) return;
-  delete store.worlds[oldName];
-  w.name = target;
-  store.worlds[target] = w;
-  if (store.current === oldName) store.current = target;
-  scheduleWrite();
-}
-
-/** Delete a world; returns whichever world is active afterward (creates a default if empty). */
-export function deleteNamed(name: string): World {
-  delete store.worlds[name];
-  if (!Object.keys(store.worlds).length) {
-    const w = emptyWorld(DEFAULT_NAME);
-    store.worlds[w.name] = w;
-    store.current = w.name;
-  } else if (store.current === name) {
-    store.current = Object.keys(store.worlds)[0];
-  }
-  scheduleWrite();
-  return currentWorld();
-}
+/** Called when the open map's connection to the server comes up or goes down. */
+export function onSyncStatus(f: (online: boolean) => void): void { statusListeners.add(f); }

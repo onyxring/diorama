@@ -1,3 +1,6 @@
+import type { Shape } from './types';
+import { DIR_KEY, KNOWN_PROP_TYPES } from './stdlib';
+
 // ─────────────────────────────────────────────────────────────────────────────
 // The world model — diorama's single source of truth.
 //
@@ -19,23 +22,49 @@ export const OPPOSITE: Record<Direction, Direction> = {
 /** A named value on a room or thing. Exporters map these onto target-language fields. */
 export type PropertyValue = string | number | boolean | string[];
 
-/** A Beguile type. Drives both which editor the panel shows and how the value is exported. */
+/** What kind of value a property holds. Target-neutral: it decides the editor the panel shows,
+ *  and each export target decides how to write it and what to call it (see export/exporter.ts). */
 export type PropType =
-  | 'string' | 'int' | 'uint' | 'float' | 'bool' | 'dictionaryWord'
-  | 'array<string>' | 'array<dictionaryWord>' | 'array<int>';
+  | 'text' | 'int' | 'uint' | 'float' | 'bool' | 'word'
+  | 'texts' | 'words' | 'ints' | 'attributes' | 'object' | 'choice';
 
 export const PROP_TYPES: PropType[] = [
-  'string', 'int', 'uint', 'float', 'bool', 'dictionaryWord',
-  'array<string>', 'array<dictionaryWord>', 'array<int>',
+  'text', 'int', 'uint', 'float', 'bool', 'word', 'texts', 'words', 'ints', 'attributes', 'object', 'choice',
 ];
 
-export function isArrayType(t: PropType): boolean { return t.startsWith('array<'); }
+/** Kinds that hold a list of values. */
+const LIST_TYPES = new Set<PropType>(['texts', 'words', 'ints', 'attributes']);
+
+/** Property kinds from before they were target-neutral (they were Beguile type names). */
+const OLD_KINDS: Record<string, PropType> = {
+  string: 'text', dictionaryWord: 'word', 'array<string>': 'texts',
+  'array<dictionaryWord>': 'words', 'array<int>': 'ints', 'array<attribute>': 'attributes',
+};
+
+/** Bring a property list stored before the rename up to date, in place. */
+export function migrateKinds(props: Property[]): void {
+  for (const p of props) if (p.type && OLD_KINDS[p.type]) p.type = OLD_KINDS[p.type];
+}
+
+
+
+/** The object an `object`-typed property points at, if its value is one on the map. A value
+ *  that isn't an object id is free text (an identifier defined outside the map). */
+export function refTarget(world: World, p: Property): Room | undefined {
+  return typeof p.value === 'string' && p.value ? world.rooms.find((r) => r.id === p.value) : undefined;
+}
+
+export function isArrayType(t: PropType): boolean { return LIST_TYPES.has(t); }
 
 export interface Property {
   key: string;                 // e.g. "description", "dark", "name"
-  value: PropertyValue;
+  value: PropertyValue;        // for `object`: the target object's id, or free text
   type?: PropType;             // omitted → inferred from the value / known-key defaults
+  typed?: boolean;             // for targets that declare types: write it (`string x = …;`)? unset = target default
+  section?: boolean;           // a section header in the panel's list (key = its title); never exported
+  options?: string[];          // `choice`: the names offered (a type's own list wins; see choiceOptions)
 }
+
 
 /** A connection from one room to another. */
 export interface Exit {
@@ -60,6 +89,7 @@ export interface Room {
   x: number;                   // canvas position
   y: number;
   parent?: string;             // id of the containing object, if any
+  shape?: Shape;               // display override; unset = the type's shape (never exported)
   properties: Property[];      // description, flags, …
   exits: Exit[];
   things: Thing[];
@@ -137,41 +167,65 @@ export function setShortName(world: World, room: Room, printed: string): void {
   }
 }
 
+/** Re-derive the object identifier from the current short name (e.g. after a mistranscription). */
+export function regenerateObjectName(world: World, room: Room): void {
+  const sn = room.properties.find((p) => p.key === 'short_name')?.value;
+  const base = beguileIdent(sn ? String(sn) : '');
+  if (base) room.name = uniqueName(world, base, room.id);
+}
+
 /** Set the object identifier directly (manual edit); coerced to a valid, unique identifier. */
 export function setObjectName(world: World, room: Room, id: string): void {
   const base = sanitizeIdent(id);
   room.name = base ? uniqueName(world, base, room.id) : '';
 }
 
-/** Connect two rooms. Adds the reciprocal exit unless one-way. Idempotent; updates
- *  the direction if the exit already exists. */
-export function connect(world: World, fromId: string, toId: string, dir?: Direction, oneWay = false): void {
-  const from = world.rooms.find(r => r.id === fromId);
-  const to = world.rooms.find(r => r.id === toId);
+/** Point `from`'s exit in `dir` at `to`. The target's opposite exit is filled in too when
+ *  `reciprocal` says it has that property and it's empty. */
+export function connect(world: World, fromId: string, toId: string, dir: Direction,
+                        reciprocal: (room: Room, key: string) => boolean): void {
+  const from = world.rooms.find((r) => r.id === fromId);
+  const to = world.rooms.find((r) => r.id === toId);
   if (!from || !to || fromId === toId) return;
-  const fe = from.exits.find(e => e.to === toId);
-  if (fe) { if (dir) fe.dir = dir; } else from.exits.push({ to: toId, dir, oneWay });
-  if (!oneWay) {
-    const te = to.exits.find(e => e.to === fromId);
-    if (te) { if (dir) te.dir = OPPOSITE[dir]; } else to.exits.push({ to: fromId, dir: dir ? OPPOSITE[dir] : undefined });
+  upsertProperty(from, DIR_KEY[dir], toId, 'object');
+  const back = DIR_KEY[OPPOSITE[dir]];
+  const cur = to.properties.find((p) => p.key === back);
+  if (reciprocal(to, back) && (!cur || !cur.value)) upsertProperty(to, back, fromId, 'object');
+}
+
+/** Clear every exit between two objects, both ways (the properties stay, emptied). */
+export function disconnect(world: World, aId: string, bId: string): void {
+  for (const [x, y] of [[aId, bId], [bId, aId]]) {
+    const r = world.rooms.find((q) => q.id === x);
+    if (!r) continue;
+    for (const p of r.properties) if (p.type === 'object' && p.value === y) p.value = '';
+    r.exits = r.exits.filter((e) => e.to !== y);
   }
 }
 
-/** Remove the connection between two rooms (both directions). */
-export function disconnect(world: World, aId: string, bId: string): void {
-  const a = world.rooms.find(r => r.id === aId);
-  const b = world.rooms.find(r => r.id === bId);
-  if (a) a.exits = a.exits.filter(e => e.to !== bId);
-  if (b) b.exits = b.exits.filter(e => e.to !== aId);
-}
-
-/** Delete a room and any exits or parent links pointing at it. */
+/** Delete an object and clear any exits, references or parent links pointing at it. */
 export function deleteRoom(world: World, id: string): void {
   world.rooms = world.rooms.filter(r => r.id !== id);
   for (const r of world.rooms) {
     r.exits = r.exits.filter(e => e.to !== id);
+    for (const p of r.properties) if (p.type === 'object' && p.value === id) p.value = '';
     if (r.parent === id) delete r.parent;
   }
+}
+
+/** Turn exits from the earlier exit list into direction properties. Returns true if any moved. */
+export function migrateExits(world: World): boolean {
+  let moved = false;
+  for (const r of world.rooms) {
+    const keep = [];
+    for (const e of r.exits) {
+      if (!e.dir) { keep.push(e); continue; }
+      if (!r.properties.some((p) => p.key === DIR_KEY[e.dir!] && p.value)) upsertProperty(r, DIR_KEY[e.dir], e.to, 'object');
+      moved = true;
+    }
+    r.exits = keep;
+  }
+  return moved;
 }
 
 /** Canvas grid cell size; rooms snap to it. */
@@ -185,19 +239,9 @@ export function setProperty(target: Room | Thing, key: string, value: PropertyVa
 }
 
 // Well-known IF property names → their most common Beguile type. Others default to string.
-const KNOWN_PROP_TYPES: Record<string, PropType> = {
-  description: 'string', initial: 'string', when_on: 'string', when_off: 'string',
-  when_open: 'string', when_closed: 'string', before: 'string', after: 'string',
-  name: 'array<dictionaryWord>', synonyms: 'array<dictionaryWord>',
-  adjective: 'array<dictionaryWord>', plural: 'array<dictionaryWord>',
-  dark: 'bool', scenery: 'bool', static: 'bool', concealed: 'bool', edible: 'bool',
-  open: 'bool', openable: 'bool', locked: 'bool', lockable: 'bool', container: 'bool',
-  supporter: 'bool', enterable: 'bool', switchable: 'bool', on: 'bool', light: 'bool',
-  capacity: 'int', weight: 'int',
-};
 
 export function defaultPropType(key: string): PropType {
-  return KNOWN_PROP_TYPES[key.trim().toLowerCase()] ?? 'string';
+  return KNOWN_PROP_TYPES[key.trim().toLowerCase()] ?? 'text';
 }
 
 /** The effective type of a property — explicit, else the known-key default, else inferred. */
@@ -207,8 +251,8 @@ export function propType(p: Property): PropType {
   if (known) return known;
   if (typeof p.value === 'boolean') return 'bool';
   if (typeof p.value === 'number') return 'int';
-  if (Array.isArray(p.value)) return 'array<string>';
-  return 'string';
+  if (Array.isArray(p.value)) return 'texts';
+  return 'text';
 }
 
 /** Convert a value to another property type (used when the user changes a property's type). */
@@ -219,9 +263,9 @@ export function coerceValue(v: PropertyValue, to: PropType): PropertyValue {
     case 'bool': return typeof v === 'boolean' ? v : ['true', 'yes', '1', 'on'].includes(text.trim().toLowerCase());
     case 'int': case 'uint': { const n = parseInt(text, 10); const m = Number.isFinite(n) ? n : 0; return to === 'uint' ? Math.max(0, m) : m; }
     case 'float': { const n = parseFloat(text); return Number.isFinite(n) ? n : 0; }
-    case 'dictionaryWord': return text.trim().split(/\s+/)[0] || '';
-    case 'array<string>': case 'array<dictionaryWord>': case 'array<int>': return list;
-    default: return text;   // 'string'
+    case 'word': return text.trim().split(/\s+/)[0] || '';
+    case 'texts': case 'words': case 'ints': case 'attributes': return list;
+    default: return text;   // 'text', 'object'
   }
 }
 

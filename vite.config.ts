@@ -6,6 +6,7 @@ import basicSsl from '@vitejs/plugin-basic-ssl';
 // run offline. The manifest below drives "Add to Home Screen"; the service worker
 // (autoUpdate) precaches the built assets.
 export default defineConfig({
+  build: { target: 'es2022' },   // main.ts awaits the local cache at the top level
   // Bind to all interfaces so a tablet on the same network can reach the dev server
   // at http://<host>.local:5173 (Vite defaults to localhost-only, which just hangs
   // from another device). Vite prints the reachable "Network:" URL on start.
@@ -18,8 +19,11 @@ export default defineConfig({
     // Proxy speech-to-text to the local Whisper server (server/run.sh) so the browser
     // only ever calls this same (https) origin — no CORS, no mixed content.
     proxy: {
-      '/stt': { target: 'http://127.0.0.1:8760', changeOrigin: true },
+      '/stt': { target: 'http://127.0.0.1:8760', changeOrigin: true, ws: true },
       '/polish': { target: 'http://127.0.0.1:8760', changeOrigin: true },
+      // Maps and the type library: the store service (store/server.js).
+      '/api': { target: 'http://127.0.0.1:8770', changeOrigin: true },
+      '/sync': { target: 'http://127.0.0.1:8770', changeOrigin: true, ws: true },
     },
   },
   plugins: [

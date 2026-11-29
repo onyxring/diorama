@@ -1,28 +1,39 @@
 import './style.css';
 import type { World } from './model/world';
-import { currentWorld, currentName, saveCurrent } from './model/storage';
+import { openCurrent, saveCurrent, refreshMaps, onRemoteChange, onSyncStatus, undo, redo, checkpoint } from './model/storage';
+import { typeNames, startTypes, onTypesChange } from './model/types';
 import { Canvas } from './editor/canvas';
 import { Panel } from './editor/panel';
 import { initStatus, setStatus } from './editor/status';
 import { ensureMic, isRecordingSupported } from './speech/recorder';
+import { keepSttConnected } from './speech/sttSocket';
 import { openSettings } from './editor/settingsView';
 import { openWorlds } from './editor/worldsView';
+import { openTypes } from './editor/typesView';
 import { makeTypeSelect } from './editor/typeSelect';
 import { getSettings, saveSettings } from './settings';
-import { getExporter } from './export';
+import { exporters, activeExporter, setActiveExporter } from './export';
+
+// Load the type library and the last-open map from this device's cache (instant, works
+// offline); both then sync with the store server in the background.
+await startTypes();
+let world = await openCurrent();
 
 // ── layout ───────────────────────────────────────────────────────────────────
 const app = document.querySelector<HTMLDivElement>('#app')!;
 app.innerHTML = `
   <header class="toolbar">
     <span class="brand">di<span class="or">or</span>ama</span>
-    <button id="worlds" class="btn worldname" title="Worlds">${escapeHtml(currentName())} ▾</button>
+    <button id="worlds" class="btn worldname" title="Maps">${escapeHtml(world.name)} ▾</button>
     <div class="tb-spacer"></div>
     <span class="newtype-label">New:</span>
     <span id="newtype-host" class="newtype-host" title="Type for new objects"></span>
+    <button id="undo" class="btn icon" title="Undo (⌘Z)">↶</button>
+    <button id="redo" class="btn icon" title="Redo (⇧⌘Z)">↷</button>
     <button id="select" class="btn icon" title="Select multiple">⬚</button>
+    <button id="types" class="btn" title="Types: shapes and default properties">Types</button>
     <button id="settings" class="btn icon" title="Settings">⚙</button>
-    <button id="recenter" class="btn icon" title="Recenter">⌖</button>
+    <button id="recenter" class="btn icon" title="Fit the map in view">⌖</button>
     <button id="export" class="btn">Export</button>
   </header>
   <div class="workspace">
@@ -33,6 +44,7 @@ app.innerHTML = `
   <div id="sheet" class="sheet hidden">
     <pre id="sheet-code"></pre>
     <div class="sheet-actions">
+      <select id="sheet-target" class="field-input" title="Export target"></select>
       <button id="sheet-copy" class="btn">Copy</button>
       <button id="sheet-close" class="btn">Close</button>
     </div>
@@ -41,14 +53,13 @@ app.innerHTML = `
 
 initStatus(document.querySelector<HTMLElement>('#status')!);
 
-let world = currentWorld();
 const stage = document.querySelector<HTMLElement>('#stage')!;
 const panelHost = document.querySelector<HTMLElement>('#panel')!;
 const worldsBtn = document.querySelector<HTMLButtonElement>('#worlds')!;
 const selectBtn = document.querySelector<HTMLButtonElement>('#select')!;
 const newTypeHost = document.querySelector<HTMLElement>('#newtype-host')!;
 
-const save = () => saveCurrent(world);   // debounced; persists across refresh (see model/storage)
+const save = () => saveCurrent(world);   // copies what changed into the map's document (model/storage)
 
 let canvas: Canvas;                      // forward ref for the panel's parent-pick callback
 
@@ -56,15 +67,24 @@ const panel = new Panel(
   panelHost,
   world,
   () => { canvas.refresh(); save(); },                          // a field edit → re-render + save
-  () => { canvas.clearSelection(); panel.show(null); save(); }, // object(s) deleted
   (cb) => canvas.beginPick(cb),                                 // "Choose parent" → pick on canvas
 );
 
 canvas = new Canvas(stage, world, {
   onSelect: (room) => panel.show(room),
   onMultiSelect: (rooms) => panel.showSelection(rooms),
-  onChange: () => save(),
+  onChange: () => { checkpoint(); save(); checkpoint(); },   // each canvas action is its own undo step
+  onMultiMode: (on) => selectBtn.classList.toggle('on', on),
 });
+
+// Another device changed the open map or the type library → redraw.
+onRemoteChange(() => { canvas.refresh(); panel.refresh(); worldsBtn.textContent = `${world.name} ▾`; });
+onTypesChange(() => { canvas.refresh(); panel.refresh(); mountNewType(); });
+onSyncStatus((online) => {
+  worldsBtn.classList.toggle('offline', !online);
+  worldsBtn.title = online ? 'Maps (synced)' : 'Maps (offline: changes stay on this device until it reconnects)';
+});
+void refreshMaps();
 
 // Switch/create/delete a world → repoint the editor at it.
 const activateWorld = (w: World) => {
@@ -72,16 +92,12 @@ const activateWorld = (w: World) => {
   canvas.setWorld(world);
   panel.setWorld(world);
   selectBtn.classList.remove('on');                            // setWorld exits Select mode
-  worldsBtn.textContent = `${currentName()} ▾`;
+  worldsBtn.textContent = `${world.name} ▾`;
   mountNewType();                                              // refresh type options for the new world
 };
 
 // Global default type stamped on new objects (persisted). A dropdown seeded with types in use.
-const distinctTypes = (): string[] => {
-  const set = new Set<string>(['object', 'room']);
-  for (const r of world.rooms) if (r.type) set.add(r.type);
-  return [...set].filter(Boolean).sort();
-};
+const distinctTypes = (): string[] => typeNames(world);
 const mountNewType = () => {
   newTypeHost.innerHTML = '';
   newTypeHost.appendChild(makeTypeSelect({
@@ -93,19 +109,14 @@ const mountNewType = () => {
 canvas.setNewType(getSettings().defaultType || 'object');
 mountNewType();
 
-// ── warm mic + model on first interaction ──────────────────────────────────────
-// iOS needs a user gesture to prompt for the mic, so it can't be literally at page open —
-// but doing it on the FIRST tap gets the permission dialog out of the way up front (not
-// mid-dictation), and prefetches the Whisper model so the first hold-to-talk is ready.
-let warmed = false;
-app.addEventListener('pointerdown', async () => {
-  if (warmed) return;
-  warmed = true;
-  if (isRecordingSupported()) {
-    try { await ensureMic(); }                     // acquire mic + build capture graph → instant presses
-    catch { /* denied/unavailable; dictation will report it later */ }
-  }
-});
+// ── warm the mic and the speech server connection ──────────────────────────────
+// iOS needs a user gesture to start the mic, so the first tap starts it (and gets the
+// permission prompt out of the way before any dictation). Later taps revive it if iOS
+// suspended it in the background; when it's already running this is a no-op.
+keepSttConnected(getSettings().engine === 'local');
+app.addEventListener('pointerdown', () => {
+  if (isRecordingSupported()) ensureMic().catch(() => { /* denied: dictation reports it */ });
+}, { capture: true });
 
 // ── toolbar actions ────────────────────────────────────────────────────────────
 worldsBtn.addEventListener('click', () => openWorlds(activateWorld));
@@ -115,12 +126,39 @@ selectBtn.addEventListener('click', () => {
   canvas.setMultiMode(on);
 });
 document.querySelector('#settings')!.addEventListener('click', () => openSettings());
+document.querySelector('#undo')!.addEventListener('click', () => undo());
+document.querySelector('#redo')!.addEventListener('click', () => redo());
+// Delete / Backspace deletes the selection (outside text boxes); ↶ brings it back.
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+  if ((e.target as HTMLElement).closest('input, textarea, select, [contenteditable]')) return;
+  e.preventDefault();
+  canvas.deleteSelection();
+});
+// ⌘Z / ⇧⌘Z (Ctrl on other systems) undo map edits, except inside a text box, which keeps its own undo.
+window.addEventListener('keydown', (e) => {
+  if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'z') return;
+  const t = e.target as HTMLElement;
+  if (t.closest('input, textarea, select, [contenteditable]')) return;
+  e.preventDefault();
+  if (e.shiftKey) redo(); else undo();
+});
+document.querySelector('#types')!.addEventListener('click', () =>
+  openTypes(world, distinctTypes, () => { canvas.refresh(); panel.refresh(); mountNewType(); save(); }));
 document.querySelector('#recenter')!.addEventListener('click', () => canvas.recenter());
 
 const sheet = document.querySelector<HTMLElement>('#sheet')!;
 const sheetCode = document.querySelector<HTMLElement>('#sheet-code')!;
+const sheetTarget = document.querySelector<HTMLSelectElement>('#sheet-target')!;
+sheetTarget.innerHTML = exporters.map((x) => `<option value="${x.id}">${x.label}</option>`).join('');
+sheetTarget.addEventListener('change', () => {
+  setActiveExporter(sheetTarget.value);
+  sheetCode.textContent = activeExporter().export(world);
+  panel.refresh();                                  // type names and the "typed" switch follow the target
+});
 document.querySelector('#export')!.addEventListener('click', () => {
-  sheetCode.textContent = getExporter('beguile')!.export(world);
+  sheetTarget.value = activeExporter().id;
+  sheetCode.textContent = activeExporter().export(world);
   sheet.classList.remove('hidden');
 });
 document.querySelector('#sheet-copy')!.addEventListener('click', async () => {

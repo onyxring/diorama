@@ -1,91 +1,74 @@
 import type { Exporter } from './exporter';
-import type { World, Room, Property, Direction } from '../model/world';
-import { roomName, propType, isArrayType } from '../model/world';
+import { isTyped } from './exporter';
+import type { World, Room, Property, PropType } from '../model/world';
+import { propType } from '../model/world';
+import { prepare, quote, type Prepared } from './common';
 
-// The Beguile exporter — diorama's first target.
-//
-// Emits each object as a Beguile declaration `<type> <id> { … }`, where the object's TYPE is
-// the class (object, thing, room, …). Those classes come from the Beguile standard library /
-// your own definitions — this file only generates the world data. Properties carry Beguile
-// type declarations (string/int/array<dictionaryWord>/…), booleans become I6 attributes, and
-// directional exits use the standard-library `<dir>_to` notation.
+// The Beguile target. Each object becomes `<type> <id> { … }`, its type being the class
+// (object, room, …) from the Beguile library or your own code. Attributes go in one
+// `attributes = { … };` line; other properties are declared with their Beguile type
+// (`string description = …;`) or assigned (`n_to = kitchen;`), per the "typed" switch.
 
-const DIR_PROP: Record<Direction, string> = {
-  n: 'n_to', s: 's_to', e: 'e_to', w: 'w_to',
-  ne: 'ne_to', nw: 'nw_to', se: 'se_to', sw: 'sw_to',
-  u: 'u_to', d: 'd_to', in: 'in_to', out: 'out_to',
+const KIND_NAMES: Record<PropType, string> = {
+  text: 'string', int: 'int', uint: 'uint', float: 'float', bool: 'bool', word: 'dictionaryWord',
+  texts: 'array<string>', words: 'array<dictionaryWord>', ints: 'array<int>',
+  attributes: 'array<attribute>', object: 'object', choice: 'choice',
 };
 
-// Boolean flags that are I6 attributes → collected into `attributes = { … }`. Other booleans
-// are emitted as `bool key = …;` properties.
-const I6_ATTRIBUTES = new Set([
-  'light', 'container', 'supporter', 'openable', 'open', 'lockable', 'locked', 'on',
-  'switchable', 'static', 'scenery', 'concealed', 'edible', 'enterable', 'animate',
-  'transparent', 'clothing', 'worn', 'proper', 'pluralname', 'male', 'female', 'neuter', 'absent',
-]);
-
-function ident(name: string, fallback: string): string {
-  const id = name.trim().replace(/[^A-Za-z0-9_]+/g, '_').replace(/^(\d)/, '_$1');
-  return id.length ? id : fallback;
+// A dictionary word: `.word`, or, for one the dot form can't spell (starting with a digit,
+// where `.101` would be a float), a string cast: `(dictionaryWord)"101"`.
+function dictWord(w: string): string {
+  const t = w.trim().replace(/[‘’]/g, "'");
+  return /^[a-z]/i.test(t) ? `.${t}` : `(dictionaryWord)"${t}"`;
 }
 
-function quote(s: string): string {
-  // Beguile strings use I6 conventions: ~ for a literal double-quote, ^ for newline.
-  return '"' + s.replace(/"/g, '~').replace(/\n/g, '^') + '"';
-}
-
-function emitProperty(p: Property): string {
-  const type = propType(p);
+function emitProperty(p: Property, x: Prepared): string {
+  const kind = propType(p);
   const v = p.value;
-  if (type === 'bool') return `    bool ${p.key} = ${v === true ? 'true' : 'false'};`;
-  if (type === 'int' || type === 'uint' || type === 'float') {
-    const n = typeof v === 'number' ? v : (type === 'float' ? parseFloat(String(v)) : parseInt(String(v), 10));
-    return Number.isFinite(n) ? `    ${type} ${p.key} = ${n};` : '';
+  const decl = (t: string) => (isTyped(beguileExporter, p) ? `${t} ` : '');
+  switch (kind) {
+    case 'object': {                           // the target's object name, or text as written
+      const t = String(v ?? '').trim();
+      if (!t) return '';
+      return x.isObject(t) ? `    ${decl(x.typeOf(t))}${p.key} = ${x.idOf(t)};` : `    ${decl('object')}${p.key} = ${t};`;
+    }
+    case 'choice': { const t = String(v ?? '').trim(); return t ? `    ${p.key} = ${t};` : ''; }   // a name, as written
+    case 'bool': return `    ${decl('bool')}${p.key} = ${v === true ? 'true' : 'false'};`;
+    case 'int': case 'uint': case 'float': {
+      const n = typeof v === 'number' ? v : (kind === 'float' ? parseFloat(String(v)) : parseInt(String(v), 10));
+      return Number.isFinite(n) ? `    ${decl(kind)}${p.key} = ${n};` : '';
+    }
+    case 'word': {
+      const w = String(Array.isArray(v) ? (v[0] ?? '') : v).trim();
+      return w ? `    ${decl(KIND_NAMES.word)}${p.key} = ${dictWord(w)};` : '';
+    }
+    case 'attributes': {                       // a list other than `attributes`: identifiers
+      const arr = Array.isArray(v) ? v.map(String).filter(Boolean) : [];
+      return arr.length ? `    ${p.key} = {${arr.join(', ')}};` : '';
+    }
+    case 'texts': case 'words': case 'ints': {
+      const arr = Array.isArray(v) ? v : String(v ?? '').split(/[,\n]/).map(s => s.trim()).filter(Boolean);
+      if (!arr.length) return '';
+      const elems = kind === 'words' ? arr.map((w) => dictWord(String(w)))
+        : kind === 'ints' ? arr.map((n) => String(parseInt(String(n), 10) || 0))
+        : arr.map((s) => quote(String(s)));
+      return `    ${decl(KIND_NAMES[kind])}${p.key} = {${elems.join(', ')}};`;
+    }
+    default: return v ? `    ${decl('string')}${p.key} = ${quote(String(v))};` : '';
   }
-  if (type === 'dictionaryWord') {
-    const w = String(Array.isArray(v) ? (v[0] ?? '') : v).trim();
-    return w ? `    dictionaryWord ${p.key} = .${w};` : '';
-  }
-  if (isArrayType(type)) {
-    const arr = Array.isArray(v) ? v : String(v ?? '').split(/[,\n]/).map(s => s.trim()).filter(Boolean);
-    if (!arr.length) return '';
-    const elems = type === 'array<dictionaryWord>' ? arr.map(w => '.' + String(w).trim())
-      : type === 'array<int>' ? arr.map(x => String(parseInt(String(x), 10) || 0))
-      : arr.map(x => quote(String(x)));
-    return `    ${type} ${p.key} = {${elems.join(', ')}};`;
-  }
-  return v ? `    string ${p.key} = ${quote(String(v))};` : '';   // string
 }
 
-function emitRoom(room: Room, idOf: (id: string) => string, typeOf: (id: string) => string): string {
-  const type = (room.type || 'object').trim() || 'object';
-  const lines: string[] = [`${type} ${idOf(room.id)} {`];
-  // Parent reference is typed with the PARENT object's class (e.g. `room parent = bar;`).
-  if (room.parent) lines.push(`    ${typeOf(room.parent)} parent = ${idOf(room.parent)};`);
-
-  // Boolean attributes → one `attributes = { … }` line; other properties emitted individually.
-  const attrs: string[] = [];
-  for (const p of room.properties) {
-    if (propType(p) === 'bool' && p.value === true && I6_ATTRIBUTES.has(p.key.trim().toLowerCase())) {
-      attrs.push(p.key);
-    }
-  }
+function emitRoom(room: Room, x: Prepared): string {
+  const lines: string[] = [`${x.typeOf(room.id)} ${x.idOf(room.id)} {`];
+  // The parent is typed with the parent object's class (e.g. `room parent = bar;`).
+  if (room.parent) lines.push(`    ${x.typeOf(room.parent)} parent = ${x.idOf(room.parent)};`);
+  const attrs = x.attributesOf(room);
   if (attrs.length) lines.push(`    attributes = {${attrs.join(', ')}};`);
-
-  for (const p of room.properties) {
-    if (propType(p) === 'bool' && p.value === true && I6_ATTRIBUTES.has(p.key.trim().toLowerCase())) continue;
-    const line = emitProperty(p);
+  for (const p of x.propertiesOf(room)) {
+    const line = emitProperty(p, x);
     if (line) lines.push(line);
   }
-
-  for (const exit of room.exits) {
-    const prop = exit.dir ? DIR_PROP[exit.dir] : undefined;
-    if (prop) lines.push(`    ${prop} = ${idOf(exit.to)};`);
-    else lines.push(`    // exit → ${idOf(exit.to)} (no direction assigned yet)`);
-  }
-  for (const thing of room.things) {
-    lines.push(`    // TODO: object "${thing.name}" staged here`);
-  }
+  for (const exit of room.exits) lines.push(`    // exit → ${x.idOf(exit.to)} (no direction assigned yet)`);
   lines.push('}');
   return lines.join('\n');
 }
@@ -95,25 +78,20 @@ export const beguileExporter: Exporter = {
   label: 'Beguile',
   extension: '.bgl',
 
-  export(world: World): string {
-    // Map each room id to a unique Beguile identifier derived from its name.
-    const used = new Set<string>();
-    const idMap = new Map<string, string>();
-    for (const room of world.rooms) {
-      let base = ident(room.name, `room_${idMap.size + 1}`);
-      let name = base, n = 1;
-      while (used.has(name)) name = `${base}_${++n}`;
-      used.add(name);
-      idMap.set(room.id, name);
-    }
-    const idOf = (id: string) => idMap.get(id) ?? ident(roomName(world, id), id);
-    const typeOf = (id: string) => {
-      const t = (world.rooms.find(r => r.id === id)?.type || 'object').trim();
-      return t || 'object';
-    };
+  kindLabel: (kind) => KIND_NAMES[kind],
 
+  // Declared by default, except object references (exits like `n_to`) and `name`, which assign a
+  // property the class already has; `name` is additive in Inform, and declaring it
+  // `array<dictionaryWord>` is a compile error. Attribute lists are never declared.
+  typedDefault(p) {
+    const kind = propType(p);
+    if (kind === 'attributes' || kind === 'choice') return null;   // a choice's names have no known type
+    return kind !== 'object' && p.key !== 'name';
+  },
+
+  export(world: World): string {
+    const x = prepare(world);
     const header = `// ${world.name} — generated by diorama\n// Target: Beguile (github.com/onyxring/beguiler)\n`;
-    const body = world.rooms.map(r => emitRoom(r, idOf, typeOf)).join('\n\n');
-    return `${header}\n${body}\n`;
+    return `${header}\n${world.rooms.map((r) => emitRoom(r, x)).join('\n\n')}\n`;
   },
 };

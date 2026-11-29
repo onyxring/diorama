@@ -1,10 +1,12 @@
 import { getSettings, saveSettings, type Engine } from '../settings';
+import { keepSttConnected } from '../speech/sttSocket';
+import { ensureMic, listMics, activeMicLabel, isRecordingSupported } from '../speech/recorder';
 
 // Settings sheet: choose the speech-to-text engine and store cloud API keys (kept in
 // localStorage on this device only).
 const ENGINES: { id: Engine; label: string; note: string }[] = [
   { id: 'ondevice', label: 'On-device (Whisper tiny)', note: 'Offline, private. Small model — lower accuracy; heavy on iPad memory.' },
-  { id: 'local', label: 'Local server (Odin)', note: 'Runs Whisper on your Mac. Accurate, private, no key. Needs server/run.sh going + same network.' },
+  { id: 'local', label: 'Whisper server (Odin)', note: 'Whisper large-v3-turbo on Odin. Fastest and most accurate; private, no key. Needs server/run.sh running.' },
   { id: 'groq', label: 'Groq (cloud)', note: 'Fast, accurate whisper-large-v3-turbo. Needs a Groq API key + network.' },
   { id: 'openai', label: 'OpenAI (cloud)', note: 'Accurate. Needs an OpenAI API key + network.' },
 ];
@@ -15,6 +17,11 @@ export function openSettings(): void {
   overlay.className = 'sheet settings-sheet';
   overlay.innerHTML = `
     <div class="settings-panel">
+      <h2>Microphone</h2>
+      <label class="field-label">Input
+        <select class="field-input" id="mic"><option value="">System default</option></select>
+      </label>
+      <div class="engine-note" id="mic-note"></div>
       <h2>Speech-to-text</h2>
       <div class="engine-list">
         ${ENGINES.map(e => `
@@ -43,6 +50,7 @@ export function openSettings(): void {
   overlay.querySelectorAll<HTMLInputElement>('input[name="engine"]').forEach((r) =>
     r.addEventListener('change', () => {
       saveSettings({ engine: r.value as Engine });
+      keepSttConnected(r.value === 'local');
       overlay.querySelectorAll('.engine').forEach((el) => el.classList.toggle('on', el.contains(r)));
     }));
   overlay.querySelector<HTMLInputElement>('#groqKey')!.addEventListener('input', (e) =>
@@ -55,7 +63,29 @@ export function openSettings(): void {
     overlay.querySelector('#polish-row')!.classList.toggle('on', on);
   });
 
-  const close = () => overlay.remove();
+  const micSel = overlay.querySelector<HTMLSelectElement>('#mic')!;
+  const micNote = overlay.querySelector<HTMLElement>('#mic-note')!;
+  const fillMics = async () => {
+    if (!isRecordingSupported()) { micNote.textContent = 'Mic capture is unavailable here.'; return; }
+    const mics = await listMics().catch(() => []);
+    const chosen = getSettings().micId;
+    micSel.innerHTML = '<option value="">System default</option>' + mics.map((m) =>
+      `<option value="${esc(m.id)}" ${m.id === chosen ? 'selected' : ''}>${esc(m.label)}</option>`).join('');
+    if (chosen && !mics.some((m) => m.id === chosen)) micSel.value = '';
+    const using = activeMicLabel();
+    micNote.textContent = using ? `In use: ${using}` : 'Not started yet. It starts on your first tap or press.';
+  };
+  micSel.addEventListener('change', async () => {
+    saveSettings({ micId: micSel.value });
+    micNote.textContent = 'Switching…';
+    try { await ensureMic(); } catch { micNote.textContent = 'That microphone isn’t available.'; return; }
+    await fillMics();
+  });
+  navigator.mediaDevices?.addEventListener?.('devicechange', fillMics);
+  // Opening Settings is a tap, so the mic can start now; device names appear once it has.
+  ensureMic().catch(() => {}).finally(fillMics);
+
+  const close = () => { navigator.mediaDevices?.removeEventListener?.('devicechange', fillMics); overlay.remove(); };
   overlay.querySelector('#settings-done')!.addEventListener('click', close);
   overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) close(); });
 }

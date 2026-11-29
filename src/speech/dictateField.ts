@@ -5,7 +5,7 @@ import { setStatus } from '../editor/status';
 // A labelled text field (single- or multi-line) with press-and-hold dictation.
 // Every editable text box in diorama is built from this, so "hold to talk" is
 // available everywhere (#3). The mic records ONLY while held; releasing stops it.
-// Names replace their contents; descriptions append.
+// Dictation appends to what's there, except single-word fields, which it replaces.
 
 export interface DictField {
   row: HTMLElement;
@@ -17,7 +17,8 @@ export interface DictFieldOptions {
   label: string;
   value: string;
   multiline?: boolean;
-  replace?: boolean;                 // true → dictation overwrites (names); false → append (descriptions)
+  replace?: boolean;                 // true → dictation overwrites (single words); false → append
+  trimPunct?: boolean;               // drop trailing punctuation from dictated text (names, words)
   onInput: (value: string) => void;
 }
 
@@ -43,7 +44,7 @@ export function makeDictField(o: DictFieldOptions): DictField {
 
   wrap.append(input, mic);
   row.append(label, wrap);
-  attachHoldToTalk(mic, input, !!o.replace, !!o.multiline, () => o.onInput(input.value));
+  attachHoldToTalk(mic, input, !!o.replace, !!o.replace || !!o.trimPunct, !!o.multiline, () => o.onInput(input.value));
 
   return { row, input, setValue: (v) => { input.value = v; } };
 }
@@ -52,6 +53,7 @@ function attachHoldToTalk(
   mic: HTMLButtonElement,
   input: HTMLInputElement | HTMLTextAreaElement,
   replace: boolean,
+  trimPunct: boolean,
   longForm: boolean,
   onChange: () => void,
 ): void {
@@ -75,7 +77,7 @@ function attachHoldToTalk(
     capturing = false;
     mic.classList.remove('rec'); mic.classList.add('busy');
     working = true;
-    const raw = await endDictation(replace);   // replace also strips trailing punctuation (names)
+    const raw = await endDictation(trimPunct);
     if (raw) {
       input.value = replace ? raw : (input.value ? input.value.replace(/\s+$/, '') + ' ' : '') + raw;
       onChange();

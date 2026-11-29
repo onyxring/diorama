@@ -1,5 +1,7 @@
-// A type picker: a native <select> of the types already in use, plus a "+" button to add a
-// new one. Picking "+" swaps the dropdown for a small text input (✓ to add, × to cancel).
+import { ensureTypeDef, saveTypes } from '../model/types';
+
+// A type picker: a native <select> of the types in the library or in use, plus a "+" button to
+// add a new one. Picking "+" swaps the dropdown for a small text input (✓ to add, × to cancel).
 // This replaces the <datalist> combo, which popped a focus-stealing bubble on some platforms.
 
 export interface TypeSelectOpts {
@@ -14,19 +16,28 @@ export function makeTypeSelect(o: TypeSelectOpts): HTMLElement {
   wrap.className = 'type-select';
   let value = o.value || 'object';
 
-  const renderSelect = () => {
-    wrap.innerHTML = '';
-    const sel = document.createElement('select');
-    sel.className = 'field-input';
+  // Fill (or refill) the options from the current types, keeping the selected one.
+  const fill = (sel: HTMLSelectElement) => {
+    sel.innerHTML = '';
     const seen = new Set<string>();
     for (const t of [value, ...o.options()]) {
       const key = (t || '').trim();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
+      if (!key || seen.has(key.toLowerCase())) continue;
+      seen.add(key.toLowerCase());
       const op = document.createElement('option');
       op.value = key; op.textContent = key; op.selected = key === value;
       sel.appendChild(op);
     }
+  };
+
+  const renderSelect = () => {
+    wrap.innerHTML = '';
+    const sel = document.createElement('select');
+    sel.className = 'field-input';
+    fill(sel);
+    // Types change elsewhere (Types screen, other objects, other devices): refresh on opening.
+    sel.addEventListener('pointerdown', () => fill(sel));
+    sel.addEventListener('focus', () => fill(sel));
     sel.addEventListener('change', () => { value = sel.value; o.onChange(value); });
     wrap.append(sel, mkBtn('+', 'Add a new type', renderInput));
   };
@@ -37,7 +48,12 @@ export function makeTypeSelect(o: TypeSelectOpts): HTMLElement {
     input.className = 'field-input';
     input.type = 'text';
     input.placeholder = o.placeholder || 'new type…';
-    const commit = () => { const v = input.value.trim(); if (v) { value = v; o.onChange(value); } renderSelect(); };
+    // A new type joins the shared type library, so it shows up in Types and on every map.
+    const commit = () => {
+      const v = input.value.trim();
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) { ensureTypeDef(v); saveTypes(); value = v; o.onChange(value); }
+      renderSelect();
+    };
     input.addEventListener('keydown', (e) => {
       const k = (e as KeyboardEvent).key;
       if (k === 'Enter') commit(); else if (k === 'Escape') renderSelect();

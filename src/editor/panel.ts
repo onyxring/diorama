@@ -1,5 +1,8 @@
 import type { Room, World } from '../model/world';
-import { deleteRoom, setShortName, setObjectName, printedName } from '../model/world';
+import { setShortName, setObjectName, regenerateObjectName, printedName } from '../model/world';
+import { SHAPES, typeShape, applyTypeDefaults, typeNames } from '../model/types';
+import { collapsible } from './collapse';
+import type { Shape } from '../model/types';
 import { makeDictField } from '../speech/dictateField';
 import { makePropertyList } from './propertyEditor';
 import { makeTypeSelect } from './typeSelect';
@@ -15,7 +18,6 @@ export class Panel {
     private root: HTMLElement,
     private world: World,
     private onChange: () => void,
-    private onDeleted: () => void,
     private onPickParent: (cb: (parent: Room) => void) => void,
   ) {
     root.classList.add('panel');
@@ -24,7 +26,29 @@ export class Panel {
       <div class="panel-body"></div>`;
     this.body = root.querySelector('.panel-body')!;
     root.querySelector('.panel-toggle')!.addEventListener('click', () => this.toggle());
+    // Remember which field was last in use, so selecting another object keeps working in it.
+    this.body.addEventListener('focusin', (e) => {
+      const t = e.target as HTMLElement;
+      const row = t.closest<HTMLElement>('.prop[data-key]');
+      const key = row ? `prop:${row.dataset.key}` : t.closest<HTMLElement>('[data-focus-key]')?.dataset.focusKey;
+      if (key) this.lastFocus = key;
+    });
     this.show(null);
+  }
+
+  private lastFocus = '';
+
+  /** Focus the field last in use if this object has it; a brand-new object gets its Display Name. */
+  private restoreFocus(room: Room, displayName: HTMLElement) {
+    let target: HTMLElement | null = null;
+    if (this.lastFocus.startsWith('prop:')) {
+      const row = [...this.body.querySelectorAll<HTMLElement>('.prop[data-key]')].find((r) => `prop:${r.dataset.key}` === this.lastFocus);
+      target = row?.querySelector<HTMLElement>('.prop-value textarea, .prop-value input:not([type=checkbox]), .prop-value select, .prop-value button') ?? null;
+    } else if (this.lastFocus) {
+      target = this.body.querySelector<HTMLElement>(`[data-focus-key="${this.lastFocus}"]`);
+    }
+    if (!target && !room.properties.some((p) => p.key === 'short_name')) target = displayName;
+    target?.focus({ preventScroll: false });
   }
 
   setWorld(w: World) { this.world = w; this.show(null); }
@@ -32,17 +56,20 @@ export class Panel {
 
   // Types already used in this world — the options offered by the Type combo box.
   private distinctTypes(): string[] {
-    const set = new Set<string>(['object', 'room']);
-    for (const r of this.world.rooms) if (r.type) set.add(r.type);
-    return [...set].sort();
+    return typeNames(this.world);
   }
   private expand() { if (this.collapsed) this.toggle(); }
+
+  private shown: Room[] = [];
+  /** Re-render the current selection (after something else changed the world). */
+  refresh(): void { this.showSelection(this.shown.filter((r) => this.world.rooms.includes(r))); }
 
   /** Convenience for single selection / clearing. */
   show(room: Room | null): void { this.showSelection(room ? [room] : []); }
 
   /** Render for the current selection: empty hint, single editor, or bulk editor. */
   showSelection(rooms: Room[]): void {
+    this.shown = rooms;
     this.body.innerHTML = '';
     if (rooms.length === 0) return this.showEmpty();
     this.expand();
@@ -52,7 +79,7 @@ export class Panel {
 
   private showEmpty(): void {
     const hint = div('panel-empty');
-    hint.textContent = 'Tap empty space to add an object; tap one to edit it.';
+    hint.textContent = 'Hold on empty space to add an object, or double-tap and hold to add one and name it by voice. Tap an object to edit it.';
     this.body.appendChild(hint);
   }
 
@@ -61,9 +88,14 @@ export class Panel {
     // Name (printed / short name) — dictatable. Derives the object id only while none is set.
     const idField = textField('Beguile object name', room.name, (v) => { setObjectName(this.world, room, v); this.onChange(); });
     const syncId = () => { idField.input.value = room.name; };
+    const regen = button('field-btn', '↻', () => { regenerateObjectName(this.world, room); syncId(); this.onChange(); });
+    regen.title = 'Regenerate from the Display Name';
+    const idWrap = div('field-wrap');
+    idWrap.append(idField.input, regen);
+    idField.row.appendChild(idWrap);
 
     const name = makeDictField({
-      label: 'Name', value: printedName(room), replace: true,
+      label: 'Display Name', value: printedName(room), trimPunct: true,
       onInput: (v) => { setShortName(this.world, room, v); syncId(); this.onChange(); },
     });
     // Capitalize Each Word — locations are usually titled ("The Dining Room"); objects aren't.
@@ -78,17 +110,35 @@ export class Panel {
     const type = labeledRow('Type', makeTypeSelect({
       value: room.type || 'object',
       options: () => this.distinctTypes(),
-      onChange: (v) => { room.type = v || 'object'; this.onChange(); },
+      onChange: (v) => { room.type = v || 'object'; applyTypeDefaults(room); this.show(room); this.onChange(); },
     }));
+
+    // Shape: appearance only. Follows the type's shape (set under Types) unless overridden here.
+    const shapeRow = div('field');
+    const renderShape = () => {
+      const typeLabel = SHAPES.find((x) => x.id === typeShape(room.type || 'object'))!.label;
+      shapeRow.innerHTML = `<label class="field-label">Shape</label>
+        <div class="field-wrap"><select class="field-input">
+          <option value="" ${room.shape ? '' : 'selected'}>As type (${typeLabel})</option>
+          ${SHAPES.map((x) => `<option value="${x.id}" ${x.id === room.shape ? 'selected' : ''}>${x.label}</option>`).join('')}
+        </select></div>`;
+      shapeRow.querySelector('select')!.addEventListener('change', (e) => {
+        const v = (e.target as HTMLSelectElement).value as Shape | '';
+        if (v) room.shape = v; else delete room.shape;
+        this.onChange();
+      });
+    };
+    renderShape();
 
     const parent = this.parentField(room);
     const props = makePropertyList(this.world, room, () => this.onChange());
 
-    const del = button('panel-delete btn', 'Delete', () => { deleteRoom(this.world, room.id); this.onDeleted(); });
 
-    // Order: object name, type, Name, parent, description (properties).
-    this.body.append(idField.row, type, name.row, parent, props, del);
-    name.input.focus();
+    // Order: the collapsible Object block (object name, type, shape, parent), Name, properties.
+    this.body.append(collapsible('panel:object', 'Object', [idField.row, type, shapeRow, parent]), name.row, props);
+    idField.input.dataset.focusKey = 'objname';
+    name.input.dataset.focusKey = 'display';
+    this.restoreFocus(room, name.input);
   }
 
   // Parent: a read-only display of the chosen object + a Choose button (pick on canvas) + clear.
@@ -134,12 +184,7 @@ export class Panel {
       onChange: (v) => { const t = v || 'object'; for (const r of rooms) r.type = t; this.onChange(); },
     }));
 
-    const del = button('panel-delete btn', `Delete ${rooms.length}`, () => {
-      for (const r of rooms) deleteRoom(this.world, r.id);
-      this.onDeleted();
-    });
-
-    this.body.append(head, type, del);
+    this.body.append(head, type);
   }
 }
 

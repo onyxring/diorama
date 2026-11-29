@@ -1,63 +1,66 @@
 import type { World } from '../model/world';
 import {
-  worldNames, currentName, switchTo, createNamed, renameWorld, deleteNamed,
+  listMaps, refreshMaps, currentId, switchTo, createMap, renameMap, deleteMap,
 } from '../model/storage';
 
-// Sheet for managing multiple worlds: switch, create, rename, delete. Calls onActivate with
-// the world that should become active (after a switch/create/delete). Storage is the source
-// of truth; this just drives it.
+// Sheet for the map library: open, create, rename, delete. Calls onActivate with the map that
+// should become active. The list shows the cached copy at once and refreshes from the server.
 export function openWorlds(onActivate: (world: World) => void): void {
   const overlay = document.createElement('div');
   overlay.className = 'sheet settings-sheet';
   document.body.appendChild(overlay);
 
   const close = () => overlay.remove();
-  const activate = (w: World) => { onActivate(w); close(); };
+  const activate = async (w: Promise<World>) => { onActivate(await w); close(); };
 
   const render = () => {
-    const cur = currentName();
+    const cur = currentId();
     overlay.innerHTML = `
       <div class="settings-panel">
-        <h2>Worlds</h2>
+        <h2>Maps</h2>
         <div class="world-list">
-          ${worldNames().map(n => `
-            <div class="world-row ${n === cur ? 'on' : ''}" data-name="${esc(n)}">
-              <button class="world-open" data-name="${esc(n)}">${esc(n)}${n === cur ? ' •' : ''}</button>
-              <button class="field-btn" data-act="rename" data-name="${esc(n)}" title="Rename">✎</button>
-              <button class="field-btn" data-act="delete" data-name="${esc(n)}" title="Delete">🗑</button>
+          ${listMaps().map((m) => `
+            <div class="world-row ${m.id === cur ? 'on' : ''}">
+              <button class="world-open" data-id="${esc(m.id)}">${esc(m.title)}${m.id === cur ? ' •' : ''}${m.synced ? '' : ' <span class="muted">(this device only)</span>'}</button>
+              <button class="field-btn" data-act="rename" data-id="${esc(m.id)}" title="Rename">✎</button>
+              <button class="field-btn" data-act="delete" data-id="${esc(m.id)}" title="Delete">🗑</button>
             </div>`).join('')}
         </div>
         <div class="world-new">
-          <input class="field-input" id="world-new-name" type="text" placeholder="New world name…"/>
+          <input class="field-input" id="world-new-name" type="text" placeholder="New map name…"/>
           <button class="btn" id="world-new-add">Add</button>
         </div>
         <div class="settings-actions"><button class="btn" id="worlds-done">Done</button></div>
       </div>`;
 
-    overlay.querySelectorAll<HTMLButtonElement>('.world-open').forEach(b =>
-      b.addEventListener('click', () => activate(switchTo(b.dataset.name!))));
+    overlay.querySelectorAll<HTMLButtonElement>('.world-open').forEach((b) =>
+      b.addEventListener('click', () => void activate(switchTo(b.dataset.id!))));
 
-    overlay.querySelectorAll<HTMLButtonElement>('[data-act="rename"]').forEach(b =>
-      b.addEventListener('click', () => {
-        const name = b.dataset.name!;
-        const next = window.prompt('Rename world', name);
-        if (next && next.trim() && next.trim() !== name) { renameWorld(name, next.trim()); render(); }
+    overlay.querySelectorAll<HTMLButtonElement>('[data-act="rename"]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const m = listMaps().find((x) => x.id === b.dataset.id);
+        if (!m) return;
+        const next = window.prompt('Rename map', m.title);
+        if (next && next.trim() && next.trim() !== m.title) {
+          await renameMap(m.id, next);
+          if (m.id === currentId()) onActivate((await switchTo(m.id)));
+          render();
+        }
       }));
 
-    overlay.querySelectorAll<HTMLButtonElement>('[data-act="delete"]').forEach(b =>
-      b.addEventListener('click', () => {
-        const name = b.dataset.name!;
-        if (!window.confirm(`Delete “${name}”? This can't be undone.`)) return;
-        const wasCurrent = name === currentName();
-        const nowCurrent = deleteNamed(name);
-        if (wasCurrent) onActivate(nowCurrent);   // active world gone → editor follows to the new current
+    overlay.querySelectorAll<HTMLButtonElement>('[data-act="delete"]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const m = listMaps().find((x) => x.id === b.dataset.id);
+        if (!m || !window.confirm(`Delete “${m.title}” on all your devices? This can't be undone.`)) return;
+        const wasCurrent = m.id === currentId();
+        const now = await deleteMap(m.id);
+        if (wasCurrent) onActivate(now);
         render();
       }));
 
     const add = () => {
-      const input = overlay.querySelector<HTMLInputElement>('#world-new-name')!;
-      const name = input.value.trim();
-      if (name) activate(createNamed(name));
+      const name = overlay.querySelector<HTMLInputElement>('#world-new-name')!.value.trim();
+      if (name) void activate(createMap(name));
     };
     overlay.querySelector('#world-new-add')!.addEventListener('click', add);
     overlay.querySelector('#world-new-name')!.addEventListener('keydown', (e) => {
@@ -67,6 +70,7 @@ export function openWorlds(onActivate: (world: World) => void): void {
   };
 
   render();
+  void refreshMaps().then(() => { if (overlay.isConnected) render(); });
   overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) close(); });
 }
 

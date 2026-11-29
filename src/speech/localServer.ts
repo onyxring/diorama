@@ -1,12 +1,11 @@
 import type { Transcriber } from './transcriber';
 
-// Transcribe on a Whisper server running on the host machine (Odin) — the model runs
-// there, not on the iPad, so there's no memory pressure and no accuracy penalty. diorama
-// POSTs the raw 16 kHz float32 PCM it already has to a same-origin `/stt`; the Vite dev
-// server proxies that to the local server (see vite.config.ts + server/).
+// Transcribe on the Whisper server on Odin (server/), so the model runs there, not on the
+// iPad. Dictation normally streams over the socket in sttSocket.ts; this one-shot POST of
+// 16 kHz float32 PCM to the same-origin `/stt` is the fallback while the socket is down.
 export const localServerTranscriber: Transcriber = {
   id: 'local',
-  label: 'Local server (Odin)',
+  label: 'Whisper server (Odin)',
   get isLoaded() { return true; },
   load: async () => {},
 
