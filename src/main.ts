@@ -1,6 +1,6 @@
 import './style.css';
 import type { World } from './model/world';
-import { openCurrent, saveCurrent, refreshMaps, onRemoteChange, onSyncStatus, undo, redo, checkpoint } from './model/storage';
+import { openCurrent, saveCurrent, refreshMaps, onRemoteChange, onSyncStatus, onSignedOut, undo, redo, checkpoint } from './model/storage';
 import { typeNames, startTypes, onTypesChange } from './model/types';
 import { Canvas } from './editor/canvas';
 import { Panel } from './editor/panel';
@@ -25,6 +25,7 @@ app.innerHTML = `
   <header class="toolbar">
     <span class="brand">di<span class="or">or</span>ama</span>
     <button id="worlds" class="btn worldname" title="Maps">${escapeHtml(world.name)} ▾</button>
+    <button id="signin" class="btn signin" hidden title="Your sign-in expired: changes stay on this device until you sign in">Sign in</button>
     <div class="tb-spacer"></div>
     <span class="newtype-label">New:</span>
     <span id="newtype-host" class="newtype-host" title="Type for new objects"></span>
@@ -80,7 +81,13 @@ canvas = new Canvas(stage, world, {
 // Another device changed the open map or the type library → redraw.
 onRemoteChange(() => { canvas.refresh(); panel.refresh(); worldsBtn.textContent = `${world.name} ▾`; });
 onTypesChange(() => { canvas.refresh(); panel.refresh(); mountNewType(); });
+const signInBtn = document.querySelector<HTMLButtonElement>('#signin')!;
+signInBtn.addEventListener('click', () => {
+  location.href = `https://auth.onyxring.com/login?rd=${encodeURIComponent(location.href)}`;
+});
+onSignedOut((out) => { signInBtn.hidden = !out; });
 onSyncStatus((online) => {
+  if (!online) void refreshMaps();               // a dropped connection may mean the sign-in lapsed
   worldsBtn.classList.toggle('offline', !online);
   worldsBtn.title = online ? 'Maps (synced)' : 'Maps (offline: changes stay on this device until it reconnects)';
 });

@@ -15,6 +15,7 @@
 // no proxy (development on the LAN).
 //
 //   DIORAMA_STORE_PORT  (8770)   DIORAMA_STORE_DATA  (./data)   DIORAMA_DEV_USER  (unset)
+//   DIORAMA_STORE_HOST  (127.0.0.1; 0.0.0.0 inside a container whose port is published on localhost only)
 
 import http from 'node:http';
 import fs from 'node:fs/promises';
@@ -26,6 +27,7 @@ import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 
 const PORT = Number(process.env.DIORAMA_STORE_PORT || 8770);
+const HOST = process.env.DIORAMA_STORE_HOST || '127.0.0.1';
 const DATA = path.resolve(process.env.DIORAMA_STORE_DATA || new URL('./data', import.meta.url).pathname);
 const DEV_USER = process.env.DIORAMA_DEV_USER || '';
 const MSG_SYNC = 0;
@@ -190,4 +192,4 @@ async function shutdown() {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-server.listen(PORT, '127.0.0.1', () => log(`listening on http://127.0.0.1:${PORT}, data in ${DATA}${DEV_USER ? `, dev user ${DEV_USER}` : ''}`));
+server.listen(PORT, HOST, () => log(`listening on http://${HOST}:${PORT}, data in ${DATA}${DEV_USER ? `, dev user ${DEV_USER}` : ''}`));

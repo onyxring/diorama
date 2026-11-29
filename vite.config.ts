@@ -21,9 +21,11 @@ export default defineConfig({
     proxy: {
       '/stt': { target: 'http://127.0.0.1:8760', changeOrigin: true, ws: true },
       '/polish': { target: 'http://127.0.0.1:8760', changeOrigin: true },
-      // Maps and the type library: the store service (store/server.js).
-      '/api': { target: 'http://127.0.0.1:8770', changeOrigin: true },
-      '/sync': { target: 'http://127.0.0.1:8770', changeOrigin: true, ws: true },
+      // Maps and the type library: the store on Baldur, through its LAN path (which signs Jim in), so the dev
+      // server and https://diorama.onyxring.com share one set of maps. For a local store instead, run
+      // `DIORAMA_DEV_USER=jim node store/server.js` and set DIORAMA_STORE_URL=http://127.0.0.1:8770.
+      '/api': { target: process.env.DIORAMA_STORE_URL || 'https://diorama.onyxring.com', changeOrigin: true },
+      '/sync': { target: process.env.DIORAMA_STORE_URL || 'https://diorama.onyxring.com', changeOrigin: true, ws: true },
     },
   },
   plugins: [

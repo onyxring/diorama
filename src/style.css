@@ -336,3 +336,4 @@ textarea.field-input { resize: vertical; min-height: 88px; }
 /* a row whose place the type fixes: a solid square in the handle's spot */
 .prop-head > .row-mark { position: absolute; left: -15px; top: 5px; width: 8px; height: 8px; border-radius: 50%; background: #60a5fa; }
 .prop-section > .row-mark { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #60a5fa; margin: 0 3px; }
+.btn.signin { background: #2563eb; border-color: #3b82f6; color: #fff; }

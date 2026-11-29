@@ -131,7 +131,8 @@ export async function refreshMaps(): Promise<MapInfo[]> {
   let server: MapInfo[];
   try {
     const res = await fetch('/api/maps', { headers: { accept: 'application/json' } });
-    if (!res.ok) return maps;
+    signedOut(res.status === 401);
+    if (!res.ok || !(res.headers.get('content-type') || '').includes('json')) return maps;
     server = await res.json();
   } catch { return maps; }
   const onServer = new Set(server.map((m) => m.id));
@@ -186,6 +187,17 @@ export function redo(): void { current?.undo.redo(); }
 
 /** Called after another device (or the local cache) changes the open map. */
 export function onRemoteChange(f: () => void): void { remoteListeners.add(f); }
+
+// Outside the house the site sits behind the onyxring sign-in; when the session lapses the store
+// answers 401 and the app offers to sign in again (the cached app keeps working meanwhile).
+const signInListeners = new Set<(out: boolean) => void>();
+let isSignedOut = false;
+function signedOut(out: boolean): void {
+  if (out === isSignedOut) return;
+  isSignedOut = out;
+  for (const f of signInListeners) f(out);
+}
+export function onSignedOut(f: (out: boolean) => void): void { signInListeners.add(f); }
 
 /** Called when the open map's connection to the server comes up or goes down. */
 export function onSyncStatus(f: (online: boolean) => void): void { statusListeners.add(f); }
