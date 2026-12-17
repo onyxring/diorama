@@ -1,7 +1,7 @@
 import type { Room, World } from '../model/world';
 import { setShortName, setObjectName, regenerateObjectName, printedName } from '../model/world';
 import { SHAPES, typeShape, applyTypeDefaults, typeNames } from '../model/types';
-import { collapsible } from './collapse';
+import { collapsible, isCollapsed, setCollapsed } from './collapse';
 import type { Shape } from '../model/types';
 import { makeDictField } from '../speech/dictateField';
 import { makePropertyList } from './propertyEditor';
@@ -12,7 +12,7 @@ import { makeTypeSelect } from './typeSelect';
 // several are selected in "Select" mode — a bulk editor that applies to all of them.
 export class Panel {
   private body: HTMLElement;
-  private collapsed = false;
+  private collapsed = isCollapsed('panel');                // remembered on this device; selecting doesn't reopen it
 
   constructor(
     private root: HTMLElement,
@@ -21,6 +21,7 @@ export class Panel {
     private onPickParent: (cb: (parent: Room) => void) => void,
   ) {
     root.classList.add('panel');
+    root.classList.toggle('collapsed', this.collapsed);
     root.innerHTML = `
       <button class="panel-toggle" title="Show/hide properties">⟩</button>
       <div class="panel-body"></div>`;
@@ -52,13 +53,12 @@ export class Panel {
   }
 
   setWorld(w: World) { this.world = w; this.show(null); }
-  toggle() { this.collapsed = !this.collapsed; this.root.classList.toggle('collapsed', this.collapsed); }
+  toggle() { this.collapsed = !this.collapsed; setCollapsed('panel', this.collapsed); this.root.classList.toggle('collapsed', this.collapsed); }
 
   // Types already used in this world — the options offered by the Type combo box.
   private distinctTypes(): string[] {
     return typeNames(this.world);
   }
-  private expand() { if (this.collapsed) this.toggle(); }
 
   private shown: Room[] = [];
   /** Re-render the current selection (after something else changed the world). */
@@ -72,7 +72,6 @@ export class Panel {
     this.shown = rooms;
     this.body.innerHTML = '';
     if (rooms.length === 0) return this.showEmpty();
-    this.expand();
     if (rooms.length === 1) this.showOne(rooms[0]);
     else this.showBulk(rooms);
   }
@@ -86,7 +85,7 @@ export class Panel {
   // ── single object ─────────────────────────────────────────────────────────────
   private showOne(room: Room): void {
     // Name (printed / short name) — dictatable. Derives the object id only while none is set.
-    const idField = textField('Beguile object name', room.name, (v) => { setObjectName(this.world, room, v); this.onChange(); });
+    const idField = textField('Object name', room.name, (v) => { setObjectName(this.world, room, v); this.onChange(); });
     const syncId = () => { idField.input.value = room.name; };
     const regen = button('field-btn', '↻', () => { regenerateObjectName(this.world, room); syncId(); this.onChange(); });
     regen.title = 'Regenerate from the Display Name';
@@ -134,11 +133,13 @@ export class Panel {
     const props = makePropertyList(this.world, room, () => this.onChange());
 
 
-    // Order: the collapsible Object block (object name, type, shape, parent), Name, properties.
-    this.body.append(collapsible('panel:object', 'Object', [idField.row, type, shapeRow, parent]), name.row, props);
+    // Order: the object name (pinned while scrolling), the collapsible Object block (type, shape,
+    // parent), Display Name, properties.
+    this.body.append(idField.row, collapsible('panel:object', 'Object', [type, shapeRow, parent]), name.row, props);
     idField.input.dataset.focusKey = 'objname';
     name.input.dataset.focusKey = 'display';
-    this.restoreFocus(room, name.input);
+    idField.row.classList.add('panel-sticky');                  // the object name stays in view while scrolling
+    if (!this.collapsed) this.restoreFocus(room, name.input);   // no focusing (or iPad keyboard) while hidden
   }
 
   // Parent: a read-only display of the chosen object + a Choose button (pick on canvas) + clear.

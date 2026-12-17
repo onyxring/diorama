@@ -5,7 +5,7 @@ import {
 } from '../model/world';
 import { I6_ATTRIBUTES } from '../model/stdlib';
 import { activeExporter, isTyped, canType } from '../export';
-import { choiceOptions, saveTypes, propertyLayout } from '../model/types';
+import { choiceOptions, saveTypes, propertyLayout, resolveChoice } from '../model/types';
 import { makeDictField } from '../speech/dictateField';
 import { isCollapsed, setCollapsed } from './collapse';
 import { beginDictation, endDictation } from '../speech/dictate';
@@ -35,7 +35,13 @@ export function makePropertyList(world: World, room: Room, onChange: () => void,
     for (const [key, type] of [['attributes', 'attributes'], ['name', 'words'], ['description', 'text']] as const) {
       if (!rows.some((p) => p.key === key)) { rows = [{ key, value: type === 'text' ? '' : [], type }, ...rows]; if (isObject) fixedKeys.add(key); }
     }
-    return rows;
+    if (!isObject) return rows;
+    // On an object, the type's properties still waiting for a value sink to the bottom; a type
+    // section left with nothing filled in drops out.
+    const blank = (p: Property) => !p.section && fixedKeys.has(p.key) && isBlank(p.value);
+    const filled = rows.filter((p) => !blank(p));
+    const top = filled.filter((p, i) => !(p.section && fixedKeys.has(p.key) && (i + 1 === filled.length || filled[i + 1].section)));
+    return [...top, ...rows.filter(blank)];
   };
   const fixed = (key: string) => isObject && fixedKeys.has(key);
 
@@ -105,11 +111,12 @@ export function makePropertyList(world: World, room: Room, onChange: () => void,
         handle.title = 'Drag to reorder';
         handle.addEventListener('pointerdown', (e) => startDrag(e, rowEl));
         (rowEl.querySelector('.prop-head') ?? rowEl).prepend(handle);
-      } else {
-        // The type fixes this row's place: a blue dot where the handle would be.
-        const mark = el('span', 'row-mark');
-        mark.title = `Ordered by the ${room.type} type (rearrange in Types)`;
-        (rowEl.querySelector('.prop-head') ?? rowEl).prepend(mark);
+      } else rowEl.classList.add('prop-fixed');           // the type fixes its place: no handle, no gutter
+      // Not filled in yet: dimmed, still editable; brightens as soon as it gets a value.
+      if (!p.section && isBlank(p.value)) {
+        rowEl.classList.add('prop-blank');
+        rowEl.addEventListener('input', () => rowEl.classList.remove('prop-blank'));
+        rowEl.addEventListener('change', () => rowEl.classList.remove('prop-blank'));
       }
       host.appendChild(rowEl);
     }
@@ -168,22 +175,40 @@ function propRow(_world: World, room: Room, p: Property, onChange: () => void, r
     onChange();
     rerender();                                                  // swap the editor to match
   });
+  // A choice's type is a name you declare yourself, so it's a text box where other kinds have
+  // the dropdown. Typing one of the dropdown's kinds (string, int, …) switches back to it.
+  let kindCtl: HTMLSelectElement | HTMLInputElement = sel;
+  if (type === 'choice') {
+    const { owner } = choiceOptions(room, p);
+    const box = input('text', owner.choiceType ?? '');
+    box.className = 'prop-type prop-choice-type';
+    box.placeholder = 'choice type';
+    box.title = 'The type its values belong to, e.g. moodKind (an enum you declare). Type a kind such as string to change kind.';
+    box.addEventListener('change', () => {
+      const v = box.value.trim();
+      const kind = PROP_TYPES.find((t) => t !== 'choice' && (t === v || activeExporter().kindLabel(t).toLowerCase() === v.toLowerCase()));
+      if (kind) { upsertProperty(room, p.key, coerceValue(p.value, kind), kind); onChange(); rerender(); return; }
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) owner.choiceType = v; else delete owner.choiceType;
+      saveTypes(); onChange(); rerender();
+    });
+    kindCtl = box;
+  }
 
   // Whether the export writes the type (`string description = …;`) or just assigns.
   const typedBox = el('label', 'prop-typed') as HTMLLabelElement;
   const cb = document.createElement('input');
-  cb.type = 'checkbox'; cb.checked = isTyped(activeExporter(), p);
+  cb.type = 'checkbox'; cb.checked = isTyped(activeExporter(), resolveChoice(room, p));
   cb.addEventListener('change', () => { p.typed = cb.checked; onChange(); });
   typedBox.title = 'Write the type in the export';
   typedBox.append(cb, document.createTextNode('typed'));
 
   const del = fieldBtn('×', () => { removeProperty(room, p.key); onChange(); rerender(); });
   del.title = fromType ? 'Clear (back to the type default)' : 'Remove property';
-  if (fromType) sel.disabled = true;                     // the type sets the kind
+  if (fromType) kindCtl.disabled = true;                 // the type sets the kind
 
   const controls = el('div', 'prop-ctl');                     // wraps under the name as one unit
-  if (canType(activeExporter(), p)) controls.append(typedBox);  // only where the export target declares types
-  controls.append(sel, del);
+  if (canType(activeExporter(), resolveChoice(room, p))) controls.append(typedBox);  // only where the export target declares types
+  controls.append(kindCtl, del);
   head.append(key, controls);
   const value = el('div', 'prop-value');
   value.appendChild(valueEditor(_world, room, p, type, onChange));
@@ -521,3 +546,5 @@ function fieldBtn(text: string, onClick: () => void): HTMLButtonElement {
   b.addEventListener('click', onClick);
   return b;
 }
+
+const isBlank = (v: unknown) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);

@@ -63,6 +63,7 @@ export interface Property {
   typed?: boolean;             // for targets that declare types: write it (`string x = …;`)? unset = target default
   section?: boolean;           // a section header in the panel's list (key = its title); never exported
   options?: string[];          // `choice`: the names offered (a type's own list wins; see choiceOptions)
+  choiceType?: string;         // `choice`: the type its names belong to (an enum declared in your code)
 }
 
 
@@ -187,8 +188,13 @@ export function connect(world: World, fromId: string, toId: string, dir: Directi
   const from = world.rooms.find((r) => r.id === fromId);
   const to = world.rooms.find((r) => r.id === toId);
   if (!from || !to || fromId === toId) return;
-  upsertProperty(from, DIR_KEY[dir], toId, 'object');
   const back = DIR_KEY[OPPOSITE[dir]];
+  // Re-pointing an exit drops the old target's return exit, or its line would stay.
+  const oldId = from.properties.find((p) => p.key === DIR_KEY[dir])?.value;
+  const old = oldId && oldId !== toId ? world.rooms.find((r) => r.id === oldId) : undefined;
+  const oldBack = old?.properties.find((p) => p.key === back);
+  if (oldBack && oldBack.value === fromId) oldBack.value = '';
+  upsertProperty(from, DIR_KEY[dir], toId, 'object');
   const cur = to.properties.find((p) => p.key === back);
   if (reciprocal(to, back) && (!cur || !cur.value)) upsertProperty(to, back, fromId, 'object');
 }

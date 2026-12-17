@@ -72,3 +72,74 @@ function mkBtn(text: string, title: string, onClick: () => void): HTMLButtonElem
   b.addEventListener('click', onClick);
   return b;
 }
+
+// One-touch type buttons for the toolbar. The most-used types (by objects on the map, then
+// object/room first) get a button each; any beyond `max` go in a "more" dropdown.
+export interface TypeButtonsOpts {
+  value: string;
+  types: string[];
+  usage: (t: string) => number;
+  glyph: (t: string) => string;
+  onChange: (v: string) => void;
+  max?: number;
+}
+
+export function makeTypeButtons(o: TypeButtonsOpts): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'type-buttons';
+  const max = o.max ?? 4;
+  const base = ['object', 'room'];
+  const rank = (t: string) => { const i = base.indexOf(t.toLowerCase()); return i < 0 ? base.length : i; };
+  const ordered = [...o.types].sort((a, b) => o.usage(b) - o.usage(a) || rank(a) - rank(b) || a.localeCompare(b));
+  const top = ordered.slice(0, max), rest = ordered.slice(max);
+  let value = o.value;
+
+  const pick = (v: string) => { value = v; o.onChange(v); paint(); };
+  const buttons = top.map((t) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn type-btn'; b.title = `New objects are ${t}`;
+    b.innerHTML = `<span class="type-btn-glyph">${o.glyph(t)}</span>`;
+    b.append(t);
+    b.addEventListener('click', () => pick(t));
+    wrap.appendChild(b);
+    return { t, b };
+  });
+  let more: HTMLSelectElement | null = null;
+  if (rest.length) {
+    more = document.createElement('select');
+    more.className = 'field-input type-more'; more.title = 'Other types';
+    more.addEventListener('change', () => { if (more!.value) pick(more!.value); });
+    wrap.appendChild(more);
+  }
+  wrap.appendChild(mkBtn('+', 'Add a new type', () => {
+    const input = document.createElement('input');
+    input.className = 'field-input type-new'; input.placeholder = 'new type…';
+    const done = (ok: boolean) => {
+      const v = input.value.trim();
+      input.remove();
+      if (ok && /^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) { ensureTypeDef(v); saveTypes(); pick(v); }
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(true); else if (e.key === 'Escape') done(false); });
+    input.addEventListener('blur', () => done(true));
+    wrap.appendChild(input); input.focus();
+  }));
+
+  function paint() {
+    for (const { t, b } of buttons) b.classList.toggle('on', t.toLowerCase() === value.toLowerCase());
+    if (more) {
+      more.innerHTML = '';
+      const inRest = rest.find((t) => t.toLowerCase() === value.toLowerCase());
+      const head = document.createElement('option');
+      head.value = ''; head.textContent = inRest ? '' : 'more…'; head.hidden = !!inRest;
+      more.appendChild(head);
+      for (const t of rest) {
+        const op = document.createElement('option');
+        op.value = t; op.textContent = t; op.selected = t === inRest;
+        more.appendChild(op);
+      }
+      more.classList.toggle('on', !!inRest);
+    }
+  }
+  paint();
+  return wrap;
+}

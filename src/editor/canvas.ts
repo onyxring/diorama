@@ -22,6 +22,10 @@ const FRAC: Partial<Record<Direction, [number, number]>> = {
   n: [0.5, 0], ne: [1, 0], e: [1, 0.5], se: [1, 1], s: [0.5, 1], sw: [0, 1], w: [0, 0.5], nw: [0, 0],
 };
 
+const EXIT_WORDS: Partial<Record<Direction, string>> = { u: 'up', d: 'down', in: 'in', out: 'out' };
+const EXIT_LABEL_GAP = 22;           // px along the line from the shape's edge to an up/down/in/out label
+const EXIT_LABEL_SIDE = 12;          // px off to the line's side, so the label doesn't sit on it
+
 interface Pt { x: number; y: number; }
 interface Box { x: number; y: number; w: number; h: number; }
 
@@ -43,7 +47,8 @@ type Act =
   | { k: 'conn'; a: string; b: string; pid: number; moved: boolean }
   | { k: 'empty'; wx: number; wy: number; sx: number; sy: number; pid: number; moved: boolean; dbl?: boolean }
   | { k: 'dictate'; id: string; pid: number }
-  | { k: 'pan1'; lx: number; ly: number; pid: number };
+  | { k: 'pan1'; lx: number; ly: number; pid: number }
+  | { k: 'marquee'; x0: number; y0: number; x1: number; y1: number; sx: number; sy: number; pid: number; moved: boolean };
 
 export interface CanvasHandlers {
   onSelect(room: Room | null): void;
@@ -85,6 +90,7 @@ export class Canvas {
     this.svg.addEventListener('pointermove', (e) => this.onMove(e));
     this.svg.addEventListener('pointerup', (e) => this.onUp(e));
     this.svg.addEventListener('pointercancel', (e) => this.onUp(e));
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && this.cancelGesture()) e.preventDefault(); });
     // Wheel (and a trackpad pinch, which arrives as a ctrl-wheel) zooms around the pointer.
     this.svg.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -125,6 +131,21 @@ export class Canvas {
     setStatus('Tap an object to set as its parent (tap empty to cancel)');
   }
   private endPick() { this.pick = null; setStatus(null); }
+  /** Escape mid-drag: put dragged objects back where they started and drop the gesture, so
+   *  releasing the pointer does nothing. Returns false when there was nothing to cancel. */
+  private cancelGesture(): boolean {
+    const a = this.act;
+    if (!a || a.k === 'dictate') return false;
+    if (a.k === 'room' && a.moved) {
+      if (a.group) for (const g of a.group) { g.r.x = g.ox; g.r.y = g.oy; }
+      else { const r = this.world.rooms.find((x) => x.id === a.id); if (r) { r.x = a.ox; r.y = a.oy; } }
+    }
+    this.clearLp();
+    this.act = null;
+    this.ghost = null;
+    this.render();
+    return true;
+  }
   private endShiftMulti() {
     this.multi = false; this.shiftMulti = false; this.multiSel.clear();
     this.h.onMultiMode?.(false);
@@ -187,6 +208,21 @@ export class Canvas {
     const f = dir && FRAC[dir];
     if (!f) return center(room);
     return outlinePoint(this.shape(room), this.body(room), f);
+  }
+  /** Where an exit line meets each object: a compass exit at its port; any other (up, down, in,
+   *  out, or none) where the shape's edge faces the other object. */
+  private exitEnds(c: { a: Room; b: Room; ad?: Direction; bd?: Direction }): { a: Pt; b: Pt } {
+    const end = (r: Room, d: Direction | undefined, other: Pt): Pt => {
+      if (d && FRAC[d]) return this.portPoint(r, d);
+      const bx = this.body(r), ctr = center(r);
+      const dx = other.x - ctr.x, dy = other.y - ctr.y;
+      if (!dx && !dy) return ctr;
+      const t = Math.min(dx ? bx.w / 2 / Math.abs(dx) : Infinity, dy ? bx.h / 2 / Math.abs(dy) : Infinity);
+      return outlinePoint(this.shape(r), bx, [0.5 + dx * t / bx.w, 0.5 + dy * t / bx.h]);
+    };
+    const ca = c.ad && FRAC[c.ad] ? this.portPoint(c.a, c.ad) : center(c.a);
+    const cb = c.bd && FRAC[c.bd] ? this.portPoint(c.b, c.bd) : center(c.b);
+    return { a: end(c.a, c.ad, cb), b: end(c.b, c.bd, ca) };
   }
   /** Where the direction port handle sits (spread out around small shapes, so it's tappable). */
   private handlePoint(room: Room, dir: Direction): Pt {
@@ -283,7 +319,8 @@ export class Canvas {
   }
   private connAt(w: Pt): { a: string; b: string } | null {
     for (const c of this.connections()) {
-      if (distToSegment(w, this.portPoint(c.a, c.ad), this.portPoint(c.b, c.bd)) <= CONN_HIT) return { a: c.a.id, b: c.b.id };
+      const { a, b } = this.exitEnds(c);
+      if (distToSegment(w, a, b) <= CONN_HIT) return { a: c.a.id, b: c.b.id };
     }
     return null;
   }
@@ -328,7 +365,12 @@ export class Canvas {
     }
     const conn = plain ? this.connAt(w) : null;
     if (conn) { this.act = { k: 'conn', a: conn.a, b: conn.b, pid: e.pointerId, moved: false }; return; }
-    // On empty canvas: hold → type menu; double-tap and hold the second press → create + dictate.
+    // In Select mode, or with shift held, a drag on empty canvas draws a box selecting what it touches.
+    if (!this.pick && (this.multi || e.shiftKey)) {
+      this.act = { k: 'marquee', x0: w.x, y0: w.y, x1: w.x, y1: w.y, sx: e.clientX, sy: e.clientY, pid: e.pointerId, moved: false };
+      return;
+    }
+    // On empty canvas: hold → type menu; double-tap → create; double-tap and hold → create + dictate.
     const lt = this.lastTap;
     const dbl = plain && !!lt && e.timeStamp - lt.t < DOUBLE_MS && Math.hypot(e.clientX - lt.x, e.clientY - lt.y) < DOUBLE_SLOP;
     this.lastTap = null;
@@ -375,6 +417,9 @@ export class Canvas {
       if (!a.moved && Math.hypot(e.clientX - a.sx, e.clientY - a.sy) < TAP_SLOP) return;
       this.clearLp();                                                            // a drag, not a hold
       this.act = { k: 'pan1', lx: e.clientX, ly: e.clientY, pid: e.pointerId };  // empty drag → pan
+    } else if (a.k === 'marquee') {
+      if (!a.moved && Math.hypot(e.clientX - a.sx, e.clientY - a.sy) < TAP_SLOP) return;
+      a.moved = true; a.x1 = w.x; a.y1 = w.y; this.render();
     } else if (a.k === 'pan1') {
       this.panX += e.clientX - a.lx; this.panY += e.clientY - a.ly;
       a.lx = e.clientX; a.ly = e.clientY; this.render();
@@ -456,8 +501,32 @@ export class Canvas {
             this.lastTap = { t: e.timeStamp, x: e.clientX, y: e.clientY };
             this.select(null);
           }
+          else this.select(this.createAt(a.wx, a.wy, this.newType));   // double-tap → create, no dictation
         }
         break;
+      case 'marquee': {
+        if (!a.moved) {                                           // a tap, as on empty canvas
+          if (this.multi && this.shiftMulti) { this.endShiftMulti(); this.select(null); }
+          else if (this.multi) { this.multiSel.clear(); this.render(); this.h.onMultiSelect([]); }
+          else this.select(null);
+          break;
+        }
+        const x = Math.min(a.x0, a.x1), y = Math.min(a.y0, a.y1), w = Math.abs(a.x1 - a.x0), h = Math.abs(a.y1 - a.y0);
+        const hits = this.world.rooms.filter((r) => {
+          const b = this.body(r);
+          return b.x < x + w && b.x + b.w > x && b.y < y + h && b.y + b.h > y;
+        });
+        if (!this.multi) {                                        // shift-drag starts a multi-selection
+          this.multi = true; this.shiftMulti = true;
+          this.multiSel.clear();
+          if (this.selectedId) this.multiSel.add(this.selectedId);
+          this.selectedId = null;
+          this.h.onMultiMode?.(true);
+        }
+        for (const r of hits) this.multiSel.add(r.id);
+        this.render(); this.h.onMultiSelect(this.multiRooms());
+        break;
+      }
       case 'dictate':
         void this.finishDictate(a.id);             // release ends the name dictation
         break;
@@ -588,9 +657,24 @@ export class Canvas {
       <g transform="translate(${this.panX} ${this.panY}) scale(${this.zoom})">`;
 
     // exits
+    // exits: compass ones from their port; up/down/in/out dashed, leaving the shape's edge
+    // toward the other end, with a small label by each end saying which way it goes.
+    const labels: string[] = [];
     for (const c of this.connections()) {
-      const a = this.portPoint(c.a, c.ad), b = this.portPoint(c.b, c.bd);
-      s += `<line class="exit" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"/>`;
+      const { a, b } = this.exitEnds(c);
+      const vert = (!!c.ad && !FRAC[c.ad]) || (!!c.bd && !FRAC[c.bd]);
+      s += `<line class="exit${vert ? ' exit-vert' : ''}" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"/>`;
+      for (const [d, p, q] of [[c.ad, a, b], [c.bd, b, a]] as const) {
+        if (!d || FRAC[d]) continue;
+        const len = Math.hypot(q.x - p.x, q.y - p.y) || 1;
+        const ux = (q.x - p.x) / len, uy = (q.y - p.y) / len;   // along the line, then off to its side
+        const x = p.x + ux * EXIT_LABEL_GAP - uy * EXIT_LABEL_SIDE, y = p.y + uy * EXIT_LABEL_GAP + ux * EXIT_LABEL_SIDE;
+        labels.push(`<text class="exit-label" x="${x}" y="${y}">${EXIT_WORDS[d] ?? d}</text>`);
+      }
+    }
+    if (this.act?.k === 'marquee' && this.act.moved) {
+      const m = this.act;
+      s += `<rect class="marquee" x="${Math.min(m.x0, m.x1)}" y="${Math.min(m.y0, m.y1)}" width="${Math.abs(m.x1 - m.x0)}" height="${Math.abs(m.y1 - m.y0)}"/>`;
     }
     if (this.ghost) s += `<line class="ghost" x1="${this.ghost.from.x}" y1="${this.ghost.from.y}" x2="${this.ghost.to.x}" y2="${this.ghost.to.y}"/>`;
 
@@ -608,6 +692,7 @@ export class Canvas {
       const cls = 'room' + (this.isSelected(r.id) ? ' selected' : '');
       s += `<g class="${cls} shape-${this.shape(r)}">${this.shapeSvg(r)}</g>`;
     }
+    s += labels.join('');
     // direction ports on the selected room (normal mode only)
     const sel = !this.multi && !this.pick ? this.selected : null;
     const dt = this.delTarget();

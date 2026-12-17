@@ -44,6 +44,10 @@ body {
 
 .grid-line { stroke: var(--grid); stroke-width: 1; }
 .exit { stroke: var(--line); stroke-width: 3; stroke-linecap: round; }
+.exit-vert { stroke-dasharray: 9 7; stroke-linecap: butt; }
+.exit-label { font-size: 11px; fill: var(--muted); text-anchor: middle; dominant-baseline: middle; pointer-events: none;
+  paint-order: stroke; stroke: var(--bg, #1c1917); stroke-width: 4px; stroke-linejoin: round; }
+.marquee { fill: rgba(245, 158, 11, 0.08); stroke: var(--accent); stroke-width: 1; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
 .ghost { stroke: var(--accent); stroke-width: 3; stroke-dasharray: 6 6; }
 
 .room rect { fill: var(--panel); stroke: var(--line); stroke-width: 2; }
@@ -71,6 +75,7 @@ body {
 }
 .panel.collapsed .panel-toggle { transform: scaleX(-1); }
 .panel-body { padding: 16px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+.panel-sticky { position: sticky; top: -16px; z-index: 5; background: var(--panel); margin: -6px -16px; padding: 6px 16px; border-bottom: 1px solid var(--line); }
 .panel-empty { color: var(--muted); font-size: 13px; }
 .panel-id { color: var(--muted); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: -8px 0 2px 2px; }
 
@@ -148,6 +153,12 @@ textarea.field-input { resize: vertical; min-height: 88px; }
 .type-select { display: flex; gap: 6px; align-items: center; }
 .type-select select, .type-select input { flex: 1; min-width: 0; }
 .newtype-host .type-select select, .newtype-host .type-select input { max-width: 120px; }
+.type-buttons { display: flex; gap: 4px; align-items: center; }
+.toolbar .btn.type-btn { padding: 4px 8px; font-size: 13px; }
+.type-btn-glyph { margin-right: 4px; opacity: .8; }
+.type-more { max-width: 110px; }
+.type-more.on { background: var(--accent); color: #1c1917; }
+.type-new { max-width: 110px; }
 
 /* parent → child links on the canvas */
 .parent-link { stroke: #7dd3fc; stroke-width: 2; stroke-dasharray: 5 5; opacity: .85; }
@@ -265,6 +276,7 @@ textarea.field-input { resize: vertical; min-height: 88px; }
 .prop-list .arr-edit { gap: 6px; }
 .prop-list .chip { padding: 2px 4px 2px 8px; }
 .prop-type { padding: 2px 4px; }
+.prop-choice-type { width: 9em; }
 .prop-ref { display: flex; }
 .prop-ref .field-input { flex: 1; width: 100%; }
 .prop-list .arr-edit { flex-direction: row; flex-wrap: wrap; align-items: center; }
@@ -306,6 +318,11 @@ textarea.field-input { resize: vertical; min-height: 88px; }
 .prop { padding-left: 18px; }
 .prop-head { position: relative; }
 .prop-head > .drag-handle { position: absolute; left: -18px; top: 1px; }
+.prop.prop-fixed > .prop-head { margin-left: -18px; }        /* no handle: the name takes the gutter */
+.prop-section.prop-fixed { padding-left: 0; }
+.prop-key { font-weight: 700; }
+.prop-blank { opacity: 0.5; transition: opacity 0.12s; }
+.prop-blank:hover, .prop-blank:focus-within { opacity: 1; }
 
 /* pills, tinted by what they hold so they stand apart from buttons and from each other */
 .chip { --pill: 245, 158, 11; background: rgba(var(--pill), 0.16); border-color: rgba(var(--pill), 0.55); color: rgb(var(--pill-ink, 253, 230, 138)); }
@@ -334,6 +351,4 @@ textarea.field-input { resize: vertical; min-height: 88px; }
 /* no rules between properties: the indentation separates them */
 .prop + .prop { border-top: none; padding-top: 4px; }
 /* a row whose place the type fixes: a solid square in the handle's spot */
-.prop-head > .row-mark { position: absolute; left: -15px; top: 5px; width: 8px; height: 8px; border-radius: 50%; background: #60a5fa; }
-.prop-section > .row-mark { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #60a5fa; margin: 0 3px; }
 .btn.signin { background: #2563eb; border-color: #3b82f6; color: #fff; }

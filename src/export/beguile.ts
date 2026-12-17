@@ -6,7 +6,7 @@ import { prepare, quote, type Prepared } from './common';
 
 // The Beguile target. Each object becomes `<type> <id> { … }`, its type being the class
 // (object, room, …) from the Beguile library or your own code. Attributes go in one
-// `attributes = { … };` line; other properties are declared with their Beguile type
+// `attributes = { … };` line (typed like any other property, off by default); other properties are declared with their Beguile type
 // (`string description = …;`) or assigned (`n_to = kitchen;`), per the "typed" switch.
 
 const KIND_NAMES: Record<PropType, string> = {
@@ -32,7 +32,7 @@ function emitProperty(p: Property, x: Prepared): string {
       if (!t) return '';
       return x.isObject(t) ? `    ${decl(x.typeOf(t))}${p.key} = ${x.idOf(t)};` : `    ${decl('object')}${p.key} = ${t};`;
     }
-    case 'choice': { const t = String(v ?? '').trim(); return t ? `    ${p.key} = ${t};` : ''; }   // a name, as written
+    case 'choice': { const t = String(v ?? '').trim(); return t ? `    ${decl(p.choiceType ?? '')}${p.key} = ${t};` : ''; }   // a name, as written
     case 'bool': return `    ${decl('bool')}${p.key} = ${v === true ? 'true' : 'false'};`;
     case 'int': case 'uint': case 'float': {
       const n = typeof v === 'number' ? v : (kind === 'float' ? parseFloat(String(v)) : parseInt(String(v), 10));
@@ -44,7 +44,7 @@ function emitProperty(p: Property, x: Prepared): string {
     }
     case 'attributes': {                       // a list other than `attributes`: identifiers
       const arr = Array.isArray(v) ? v.map(String).filter(Boolean) : [];
-      return arr.length ? `    ${p.key} = {${arr.join(', ')}};` : '';
+      return arr.length ? `    ${decl(KIND_NAMES.attributes)}${p.key} = {${arr.join(', ')}};` : '';
     }
     case 'texts': case 'words': case 'ints': {
       const arr = Array.isArray(v) ? v : String(v ?? '').split(/[,\n]/).map(s => s.trim()).filter(Boolean);
@@ -63,7 +63,9 @@ function emitRoom(room: Room, x: Prepared): string {
   // The parent is typed with the parent object's class (e.g. `room parent = bar;`).
   if (room.parent) lines.push(`    ${x.typeOf(room.parent)} parent = ${x.idOf(room.parent)};`);
   const attrs = x.attributesOf(room);
-  if (attrs.length) lines.push(`    attributes = {${attrs.join(', ')}};`);
+  const attrProp = room.properties.find((p) => p.key === 'attributes');
+  const attrDecl = attrProp && isTyped(beguileExporter, attrProp) ? `${KIND_NAMES.attributes} ` : '';
+  if (attrs.length) lines.push(`    ${attrDecl}attributes = {${attrs.join(', ')}};`);
   for (const p of x.propertiesOf(room)) {
     const line = emitProperty(p, x);
     if (line) lines.push(line);
@@ -85,8 +87,9 @@ export const beguileExporter: Exporter = {
   // `array<dictionaryWord>` is a compile error. Attribute lists are never declared.
   typedDefault(p) {
     const kind = propType(p);
-    if (kind === 'attributes' || kind === 'choice') return null;   // a choice's names have no known type
-    return kind !== 'object' && p.key !== 'name';
+    if (kind === 'choice') return p.choiceType ? true : null;   // typed only once it has a type name (the enum's definition is yours)
+    // name and attributes are declared on the library's base class, so they need no type.
+    return kind !== 'object' && p.key !== 'name' && p.key !== 'attributes';
   },
 
   export(world: World): string {

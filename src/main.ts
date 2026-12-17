@@ -1,7 +1,7 @@
 import './style.css';
 import type { World } from './model/world';
-import { openCurrent, saveCurrent, refreshMaps, onRemoteChange, onSyncStatus, onSignedOut, undo, redo, checkpoint } from './model/storage';
-import { typeNames, startTypes, onTypesChange } from './model/types';
+import { openCurrent, saveCurrent, currentId, refreshMaps, onRemoteChange, onSyncStatus, onSignedOut, undo, redo, checkpoint } from './model/storage';
+import { typeNames, startTypes, onTypesChange, typeShape, SHAPES } from './model/types';
 import { Canvas } from './editor/canvas';
 import { Panel } from './editor/panel';
 import { initStatus, setStatus } from './editor/status';
@@ -10,9 +10,10 @@ import { keepSttConnected } from './speech/sttSocket';
 import { openSettings } from './editor/settingsView';
 import { openWorlds } from './editor/worldsView';
 import { openTypes } from './editor/typesView';
-import { makeTypeSelect } from './editor/typeSelect';
+import { makeTypeButtons } from './editor/typeSelect';
 import { getSettings, saveSettings } from './settings';
 import { exporters, activeExporter, setActiveExporter } from './export';
+import { canSaveFiles, linkedFile, saveAs, unlinkFile, writeLinked } from './export/linkedFile';
 
 // Load the type library and the last-open map from this device's cache (instant, works
 // offline); both then sync with the store server in the background.
@@ -47,6 +48,8 @@ app.innerHTML = `
     <div class="sheet-actions">
       <select id="sheet-target" class="field-input" title="Export target"></select>
       <button id="sheet-copy" class="btn">Copy</button>
+      <button id="sheet-save" class="btn" hidden title="Save to a file; it then updates whenever the map changes, while Diorama is open here">Save…</button>
+      <button id="sheet-unlink" class="btn" hidden title="Stop updating this file">Unlink</button>
       <button id="sheet-close" class="btn">Close</button>
     </div>
   </div>
@@ -60,7 +63,7 @@ const worldsBtn = document.querySelector<HTMLButtonElement>('#worlds')!;
 const selectBtn = document.querySelector<HTMLButtonElement>('#select')!;
 const newTypeHost = document.querySelector<HTMLElement>('#newtype-host')!;
 
-const save = () => saveCurrent(world);   // copies what changed into the map's document (model/storage)
+const save = () => { saveCurrent(world); scheduleFileWrite(); };   // copies what changed into the map's document (model/storage)
 
 let canvas: Canvas;                      // forward ref for the panel's parent-pick callback
 
@@ -79,7 +82,7 @@ canvas = new Canvas(stage, world, {
 });
 
 // Another device changed the open map or the type library → redraw.
-onRemoteChange(() => { canvas.refresh(); panel.refresh(); worldsBtn.textContent = `${world.name} ▾`; });
+onRemoteChange(() => { canvas.refresh(); panel.refresh(); worldsBtn.textContent = `${world.name} ▾`; scheduleFileWrite(); });
 onTypesChange(() => { canvas.refresh(); panel.refresh(); mountNewType(); });
 const signInBtn = document.querySelector<HTMLButtonElement>('#signin')!;
 signInBtn.addEventListener('click', () => {
@@ -103,13 +106,15 @@ const activateWorld = (w: World) => {
   mountNewType();                                              // refresh type options for the new world
 };
 
-// Global default type stamped on new objects (persisted). A dropdown seeded with types in use.
+// Global default type stamped on new objects (persisted): one-touch buttons, most-used first.
 const distinctTypes = (): string[] => typeNames(world);
 const mountNewType = () => {
   newTypeHost.innerHTML = '';
-  newTypeHost.appendChild(makeTypeSelect({
+  newTypeHost.appendChild(makeTypeButtons({
     value: getSettings().defaultType || 'object',
-    options: distinctTypes,
+    types: distinctTypes(),
+    usage: (t) => world.rooms.filter((r) => (r.type || 'object').toLowerCase() === t.toLowerCase()).length,
+    glyph: (t) => SHAPES.find((x) => x.id === typeShape(t))!.label.split(' ')[0],
     onChange: (v) => { const t = v || 'object'; saveSettings({ defaultType: t }); canvas.setNewType(t); },
   }));
 };
@@ -162,11 +167,13 @@ sheetTarget.addEventListener('change', () => {
   setActiveExporter(sheetTarget.value);
   sheetCode.textContent = activeExporter().export(world);
   panel.refresh();                                  // type names and the "typed" switch follow the target
+  void updateSaveUi();
 });
 document.querySelector('#export')!.addEventListener('click', () => {
   sheetTarget.value = activeExporter().id;
   sheetCode.textContent = activeExporter().export(world);
   sheet.classList.remove('hidden');
+  void updateSaveUi();
 });
 document.querySelector('#sheet-copy')!.addEventListener('click', async () => {
   try {
@@ -176,6 +183,57 @@ document.querySelector('#sheet-copy')!.addEventListener('click', async () => {
     setStatus('Copy failed — long-press the text to select', 2500);
   }
 });
+// ── save the export to a file, kept up to date ───────────────────────────────────
+const saveBtn = document.querySelector<HTMLButtonElement>('#sheet-save')!;
+const unlinkBtn = document.querySelector<HTMLButtonElement>('#sheet-unlink')!;
+async function updateSaveUi(): Promise<void> {
+  saveBtn.hidden = !canSaveFiles;
+  if (!canSaveFiles) return;
+  const h = await linkedFile(currentId(), activeExporter().id);
+  saveBtn.textContent = h ? `Save to ${h.name}` : 'Save…';
+  unlinkBtn.hidden = !h;
+}
+saveBtn.addEventListener('click', async () => {
+  const x = activeExporter(), text = x.export(world);
+  try {
+    const r = await writeLinked(currentId(), x.id, text, true);
+    if (r === 'written') { setStatus(`Saved ${saveBtn.textContent!.replace(/^Save to /, '')}`, 1500); permissionNagged = false; return; }
+    if (r === 'needs-permission') { setStatus('Diorama needs permission to write that file', 2500); return; }
+    const base = (world.name || 'map').replace(/[^\w.-]+/g, '_');
+    const name = await saveAs(currentId(), x.id, base + x.extension, x.extension, text);
+    if (name) setStatus(`Saved ${name}; it updates as the map changes`, 2500);
+  } catch (e) {
+    setStatus(`Save failed: ${(e as Error).message}`, 3000);
+  }
+  void updateSaveUi();
+});
+unlinkBtn.addEventListener('click', async () => {
+  await unlinkFile(currentId(), activeExporter().id);
+  void updateSaveUi();
+});
+
+// Rewrite every linked export of the open map shortly after it changes.
+let fileTimer: number | undefined;
+let permissionNagged = false;
+function scheduleFileWrite(): void {
+  if (!canSaveFiles) return;
+  clearTimeout(fileTimer);
+  fileTimer = window.setTimeout(async () => {
+    for (const x of exporters) {
+      try {
+        const r = await writeLinked(currentId(), x.id, x.export(world), false);
+        if (r === 'needs-permission' && !permissionNagged) {
+          permissionNagged = true;
+          setStatus('Export → Save to resume updating your saved file', 4000);
+        }
+      } catch (e) {
+        setStatus(`Couldn't update the saved file: ${(e as Error).message}`, 3000);
+      }
+    }
+  }, 1000);
+}
+scheduleFileWrite();
+
 document.querySelector('#sheet-close')!.addEventListener('click', () => sheet.classList.add('hidden'));
 
 function escapeHtml(s: string): string {

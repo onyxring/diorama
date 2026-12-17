@@ -1,6 +1,6 @@
 import type { Property, Room, World } from './world';
 import { DIR_KEY, DIRECTIONS } from './stdlib';
-import { migrateKinds } from './world';
+import { migrateKinds, propType } from './world';
 import { openDoc, LOCAL, type DocHandle } from './ydoc';
 
 // The type library: one set of types shared by every map. Each type says how its objects are
@@ -124,8 +124,15 @@ export function shapeOf(room: Room): Shape {
  *  property wins, so editing it there changes every object of that type. */
 export function choiceOptions(room: Room, p: Property): { options: string[]; owner: Property } {
   if (!room.id) return { options: p.options ?? [], owner: p };   // editing a type's own defaults
-  const def = typeDef(room.type || 'object')?.properties.find((q) => q.key === p.key && q.options);
+  const def = typeDef(room.type || 'object')?.properties.find((q) => q.key === p.key && (q.options || q.choiceType));
   return def ? { options: def.options!, owner: def } : { options: p.options ?? [], owner: p };
+}
+
+/** A choice property with its type name filled in from wherever its options live (the type's). */
+export function resolveChoice(room: Room, p: Property): Property {
+  if (propType(p) !== 'choice') return p;
+  const t = choiceOptions(room, p).owner.choiceType;
+  return t === p.choiceType ? p : { ...p, choiceType: t };
 }
 
 /** The rows an object shows, in order: its type's properties and section headers in the type's

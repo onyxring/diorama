@@ -1,7 +1,7 @@
 import type { World, Room, Property } from '../model/world';
 import { roomName, propType } from '../model/world';
 import { I6_ATTRIBUTES } from '../model/stdlib';
-import { propertyLayout } from '../model/types';
+import { propertyLayout, resolveChoice } from '../model/types';
 
 // What every target needs from a world before writing it: a unique identifier per object,
 // object references resolved, and each object's attributes separated from its properties.
@@ -66,7 +66,7 @@ export function prepare(world: World): Prepared {
         ...laid,
         ...room.properties.filter((p) => p.key !== 'short_name' && !laid.includes(p)),
       ];
-      return ordered.filter((p) => !p.section && !isAttrBool(p) && !isAttrList(p));
+      return ordered.filter((p) => !p.section && !isAttrBool(p) && !isAttrList(p)).map((p) => resolveChoice(room, p));
     },
   };
 }
